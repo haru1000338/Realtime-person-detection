@@ -7,6 +7,11 @@ import torch.nn.functional as F
 
 import reid
 
+# 照合が終わる前（待機中・特徴量が取れない間）に表示するラベル。
+# この間の real_id は仮の番号で、照合後に別の ID に変わることがあるため画面には出さない
+PENDING_LABEL = "..."
+
+
 @dataclass
 class IDMatchResult:
     real_id: str
@@ -197,7 +202,8 @@ class IDManager:
 
         real_id = self.track_to_real_id[track_id]
         self.last_seen[real_id] = current_time
-        label = f"ID:{track_id} Real:{real_id}"
+        # 画面には Real ID だけを出す（ByteTrack のトラックIDはログ・CSVにだけ残す）
+        label = real_id if track_id in self.confirmed_tracks else PENDING_LABEL
 
         # 🌟 待機期間（ロスタイム）の処理
         if self.track_age[track_id] < self.WAIT_FRAMES:
@@ -246,4 +252,4 @@ class IDManager:
         self.track_to_real_id[track_id] = real_id
         self.confirmed_tracks[track_id] = (status, best_score)
         self.last_seen[real_id] = current_time
-        return IDMatchResult(real_id=real_id, status=status, label=f"ID:{track_id} Real:{real_id}", score=best_score)
+        return IDMatchResult(real_id=real_id, status=status, label=real_id, score=best_score)
