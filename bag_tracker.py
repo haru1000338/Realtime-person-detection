@@ -626,11 +626,11 @@ class BagTracker:
                 else:
                     continue
                 minutes = int((now - b.owner_absent_since) // 60) if b.owner_absent_since else 0
-                out.append({"box": tuple(int(v) for v in b.box), "owner": b.owner,
-                            "label": f"{b.owner} {BAG_CLASSES[b.cls]}", "style": style, "minutes": minutes})
+                out.append({"box": tuple(int(v) for v in b.box), "owner": b.owner, "key": b.bag_id,
+                            "label": f"ID:{b.owner} {BAG_CLASSES[b.cls]}", "style": style, "minutes": minutes})
         for bg in self.background:
             if now - bg.last_seen <= 1.0:  # 見えている間だけ（持ち去られた・隠れたら消える）
-                out.append({"box": tuple(int(v) for v in bg.cur_box), "owner": None,
+                out.append({"box": tuple(int(v) for v in bg.cur_box), "owner": None, "key": bg.uid,
                             "label": f"Unknown {BAG_CLASSES[bg.cls]}", "style": "unknown", "minutes": 0})
         return out
 
