@@ -1,3 +1,5 @@
+import os
+import socket
 import cv2
 import uvicorn
 import asyncio
@@ -247,6 +249,48 @@ async def generate_frames(request: Request):
 async def video_feed(request: Request):
     return StreamingResponse(generate_frames(request), media_type="multipart/x-mixed-replace; boundary=frame")
 
+# --- 接続先の表示 ---
+# コンテナ内から見える IP・ポートは外（カメラPC）から使うものと違うため、
+# 外から見た住所は起動時に環境変数 PUBLIC_URL で渡す（例: PUBLIC_URL=133.72.132.28:18011）
+SERVER_PORT = int(os.environ.get("SERVER_PORT", "8000"))
+
+
+def _public_base(value):
+    """PUBLIC_URL（"host:port" / "http://host:port" / "ws://host:port" のどれでもよい）から host:port を取り出す"""
+    value = value.strip().rstrip("/")
+    for scheme in ("ws://", "wss://", "http://", "https://"):
+        if value.startswith(scheme):
+            value = value[len(scheme):]
+    return value.split("/", 1)[0]
+
+
+def _local_ips():
+    """このマシン（コンテナ内ならコンテナ）の IP。外向きの経路に使われるものを1つ返す"""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))  # 実際には送信しない。経路の決定に使うだけ
+            return s.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"
+
+
+def print_endpoints():
+    public = os.environ.get("PUBLIC_URL", "")
+    if public:
+        base = _public_base(public)
+        print(f"📡 カメラの接続先 (SERVER_URI): ws://{base}/ws/upload")
+        print(f"🖥  ブラウザ:                  http://{base}/")
+        return
+    base = f"{_local_ips()}:{SERVER_PORT}"
+    print(f"📡 カメラの接続先 (SERVER_URI): ws://{base}/ws/upload  ※このマシンから見た住所")
+    print(f"🖥  ブラウザ:                  http://{base}/")
+    if os.path.exists("/.dockerenv"):
+        print("⚠️ Docker コンテナ内で動いています。上の住所は他のPCからは使えません。")
+        print("   ホストのIPと公開ポートを PUBLIC_URL で渡すと、正しい接続先を表示します。")
+        print("   例: docker exec -it -e PUBLIC_URL=<ホストIP>:<公開ポート> <コンテナ名> python server.py")
+
+
 if __name__ == "__main__":
     print("🚀 Webサーバーを起動します...")
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    print_endpoints()
+    uvicorn.run(app, host="0.0.0.0", port=SERVER_PORT)

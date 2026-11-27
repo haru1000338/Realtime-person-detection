@@ -1,11 +1,32 @@
+import os
+import sys
 import cv2
 import asyncio
 import websockets
 import time
 
+DEFAULT_SERVER_URI = "ws://localhost:8000/ws/upload"
+
+
+def resolve_server_uri(value):
+    """"host:port" だけでも受け付け、ws://host:port/ws/upload の形にそろえる"""
+    value = value.strip()
+    if not value:
+        return DEFAULT_SERVER_URI
+    if "://" not in value:
+        value = "ws://" + value
+    if value.rstrip("/").count("/") == 2:  # パスが無い（ws://host:port）
+        value = value.rstrip("/") + "/ws/upload"
+    return value
+
+
 async def main():
     # 🌟 宛先が http:// から ws:// (WebSocket) に変わります
-    SERVER_URI = "ws://localhost:8000/ws/upload"
+    # 接続先は「引数 → 環境変数 SERVER_URI → 下の既定値」の順に決める。
+    # server.py の起動時に表示される「カメラの接続先」をそのまま渡せばよい
+    #   例: python camera_client.py ws://133.72.132.28:18011/ws/upload
+    #       python camera_client.py 133.72.132.28:18011   （ws:// と /ws/upload は省略可）
+    SERVER_URI = resolve_server_uri(sys.argv[1] if len(sys.argv) > 1 else os.environ.get("SERVER_URI", ""))
     
     VIDEO_SOURCE = 0
     cap = cv2.VideoCapture(VIDEO_SOURCE)

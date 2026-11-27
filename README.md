@@ -141,11 +141,23 @@ streamlit run app.py
 
 物理カメラが接続されているPCで実行します。`server.py` が起動していることを確認したうえで、`camera_client.py` の接続先をサーバーに合わせてください。また、カメラの接続番号（`VIDEO_SOURCE`）も適宜変更してください。（例: `VIDEO_SOURCE = 0`）
 
-```python
-SERVER_URI = "ws://<サーバーのIPアドレス>:<公開ポート>/ws/upload"
+接続先は、`server.py` の起動時に表示される「カメラの接続先」を引数で渡します（`ws://` と `/ws/upload` は省略できます）。
+
+```bash
+python camera_client.py ws://<サーバーのIPアドレス>:<公開ポート>/ws/upload
+# または
+python camera_client.py <サーバーのIPアドレス>:<公開ポート>
 ```
 
-同じPCでサーバーもカメラも動かす場合は、`ws://localhost:8000/ws/upload` のままで問題ありません。
+引数の代わりに環境変数 `SERVER_URI` でも指定できます。どちらも無い場合は `ws://localhost:8000/ws/upload`（同じPCでサーバーもカメラも動かす場合）になります。
+
+Docker コンテナ内で `server.py` を動かす場合、コンテナからはホストのIPと公開ポートがわからないため、起動時に `PUBLIC_URL` で渡すと正しい接続先が表示されます。
+
+```bash
+docker exec -it -e PUBLIC_URL=<ホストのIPアドレス>:<公開ポート> <コンテナ名> python server.py
+```
+
+ホストのIPアドレスはホストで `hostname -I` を実行し、先頭に出るもの（`172.` で始まるものは Docker 用なので除く）を使います。公開ポートは `docker ps` の `PORTS` 欄で `0.0.0.0:<公開ポート>->8000/tcp` の形で確認できます。
 
 なお、公開ドメインは Cloudflare Access による認証で保護されているため、ブラウザ以外からのアクセスには対応していません。`camera_client.py` からはサーバへ直接接続してください。
 
