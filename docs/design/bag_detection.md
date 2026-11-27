@@ -1,7 +1,7 @@
 # カバン検出と忘れ物判定の設計
 
 - 最終更新: 2026-11-27
-- 状態: **設計のみ。未実装**
+- 状態: **実装済み（`bag_tracker.py` ほか）。録画した場面での検証は未実施**（§10）
 - 作業ブランチ: `feature/bag-detection`（`perf/realtime-pipeline` の 9e33beb から作成）
 - 対象（予定）: `filter.py`、`id_manager.py`、`visualizer.py`、`logger.py`、`server.py`、新規 `bag_tracker.py`
 - 関連文書: [`reid_architecture.md`](./reid_architecture.md)、[`implementation-gaps.md`](./implementation-gaps.md)
@@ -255,6 +255,7 @@ def _clean_expired_sessions(self, current_time, bag_last_seen=None):
 | `DIST_RATIO` | 0.3 | 距離で候補とする上限（人物の枠の高さに対する比） |
 | `LOCK_RATIO` | 0.6 | ロックに必要な候補選出の割合 |
 | `MATCH_IOU` | 0.3 | `with_owner` の対応づけの IoU 下限 |
+| `CROSS_CLASS_IOU` | 0.7 | backpack と handbag の両方で検出された同じ物を 1 つにまとめる IoU 下限 |
 | `REACQ_RATIO` | 0.6 | 再検出の距離の上限（人物の枠の高さに対する比） |
 | `FEAT_SIM_MIN` | 0.5（暫定） | 特徴量の類似度の下限。測定後に決める（§11） |
 | `EMA_ALPHA` | 0.3 | 相対位置の更新の速さ |
@@ -275,7 +276,7 @@ def _clean_expired_sessions(self, current_time, bag_last_seen=None):
 | `dwell_log.csv` | 末尾に `Items` 列（例: `backpack;handbag`）。ロック済みのカバンのみ。`app.py` の列定義も更新する |
 | `bag_events.csv`（新規） | ロック、再検出、保留、対象外（入場後に初めて見えた等）、`owner_absent`、`lost_suspected`、`owner_returned`、`gone` の出来事 |
 | `lost_items/`（新規） | `lost_suspected` になった時点のカバンの切り出し画像 |
-| `visitor_features.pt` | カバンの記録・特徴量・`bag_last_seen` を来場者データと一緒に保存し、再起動後も引き継ぐ |
+| `bag_features.pt`（新規） | カバンの記録と特徴量を保存し、再起動後も引き継ぐ。来場者データ（`visitor_features.pt`）とは別のファイルにした |
 
 ## 9. 既知の制約
 
@@ -301,6 +302,20 @@ def _clean_expired_sessions(self, current_time, bag_last_seen=None):
 | 変更前後で同じ動画を流す | FPS の低下が 5% 以内か（N1）。人物の `track_id` の振られ方が変わらないか（F2） |
 
 検証では `LOST_SUSPECT_SEC` などの時間を短く設定して行う。
+
+### 実装時に確認したこと（2026-11-27）
+
+`tests/20261105_102542.avi` の一部を、変更前（`perf/realtime-pipeline` 9e33beb）と変更後のコードに通して比べた。
+
+| 確認 | 結果 |
+|---|---|
+| 処理時間（14200 フレーム目から 3400 フレーム、人物 6〜9 人） | 平均 10.81 ms → 10.72 ms、p95 16.34 ms → 16.33 ms。差は誤差の範囲（N1） |
+| 人物の `track_id` | 3400 フレームすべてで、変更前と同じ `track_id` が同じ枠に振られた（F2） |
+| カバンのロック | この区間では、人物がカバンを持って入場する場面がなく、ロックは 0 件。入場後に初めて見えたカバンは `after_entry` として記録された |
+
+同じ物が backpack と handbag の両方で検出される場面があったため、クラスをまたいで重なった検出を 1 つにまとめる処理（`CROSS_CLASS_IOU`）を加えた。
+状態遷移は合成データのテスト（入場時のロック、背景の除外、再検出、忘れ物の判定とリセット、スタッフの除外など 22 項目）で確認した。
+§10 の場面を録画しての検証は未実施である。
 
 ## 11. 決定事項と未決事項
 

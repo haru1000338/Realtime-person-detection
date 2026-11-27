@@ -2,9 +2,12 @@ import time
 from collections import defaultdict
 
 import cv2
+from ultralytics.trackers.byte_tracker import BYTETracker
+from ultralytics.utils import YAML, IterableSimpleNamespace
 
 import reid
 
+from bag_tracker import BAG_CLASSES, BagTracker
 from id_manager import IDManager
 from visualizer import Visualizer
 from zone_analytics import ZoneAnalytics
@@ -53,43 +56,53 @@ def _prof_report(times, n_persons):
         _prof_max = 0.0
 
 
+# 人物検出に使う YOLO の重み（server.py・camtest.py もここを参照する）
+MODEL_PATH = "yolo26s.pt"
+
+PERSON_CLASS = 0
+DETECT_CLASSES = [PERSON_CLASS, *BAG_CLASSES]
+
 id_manager = IDManager()
 zone_analytics = ZoneAnalytics()
 visualizer = Visualizer()
+bag_tracker = BagTracker()
+
+# 人物だけを追跡する ByteTrack。model.track() にカバンまで渡すと、ByteTrack はクラスを区別せずに
+# 枠を対応づけるため、人物とカバンの枠が対応づいて track_id が入れ替わる恐れがある（設計書 §4）
+_person_tracker = BYTETracker(IterableSimpleNamespace(**YAML.load("bytetrack.yaml")))
 
 def process_frame(model, img, heatmap_generator, data_logger, show_heatmap=True):
     """1フレームの画像を受け取り、追跡（トラッキング）と描画を行う"""
-    t = {"yolo+track": 0.0, "reid": 0.0, "zone": 0.0, "heatmap": 0.0, "draw": 0.0}
+    t = {"yolo+track": 0.0, "reid": 0.0, "bag": 0.0, "zone": 0.0, "heatmap": 0.0, "draw": 0.0}
     t0 = time.perf_counter()
     source_img = adjust_contrast_brightness(img, contrast=1.0, brightness=0)
 
-    # 【魔法の1行】ただの推論ではなく、trackモードでByteTrack（ID追跡）を有効にする
+    # 人物とカバンを 1 回の推論でまとめて検出し、人物だけを ByteTrack に渡す
     # conf は ByteTrack 第2段（track_low_thresh）に合わせる。追跡開始の閾値は bytetrack.yaml 側で管理
-    results = model.track(source_img, conf=0.1, classes=[0], persist=True, tracker="bytetrack.yaml", verbose=False)
+    results = model.predict(source_img, conf=0.1, classes=DETECT_CLASSES, verbose=False)
+    det = results[0].boxes.cpu().numpy()
+    is_person = det.cls == PERSON_CLASS
+    tracks = _person_tracker.update(det[is_person], source_img)
+    bag_dets = [(int(c), b, float(s)) for c, b, s in zip(det.cls[~is_person], det.xyxy[~is_person], det.conf[~is_person])]
     t["yolo+track"] = time.perf_counter() - t0
     processed_results = []
     current_foot_positions = []  # 現在のフレームでの足の位置を保存するリスト
     raw_tracks = []
-    
-    if results and results[0].boxes.id is not None:
-        boxes = results[0].boxes.xyxy.cpu().numpy()
-        ids = results[0].boxes.id.cpu().numpy().astype(int)
-        classes = results[0].boxes.cls.cpu().numpy()
-        scores = results[0].boxes.conf.cpu().numpy()
-        live_track_ids = set(ids.tolist())
 
-        for box, score, track_id, cls in zip(boxes, scores, ids, classes):
-            if int(cls) != 0:
-                continue
+    if len(tracks):
+        # tracks の各行: x0, y0, x1, y1, track_id, score, cls, 検出のインデックス
+        live_track_ids = set(tracks[:, 4].astype(int).tolist())
 
-            x0, y0, x1, y1 = map(int, box)
+        for row in tracks:
+            x0, y0, x1, y1 = map(int, row[:4])
+            track_id, score = int(row[4]), float(row[5])
             crop_y0, crop_y1 = max(0, y0), min(source_img.shape[0], y1)
             crop_x0, crop_x1 = max(0, x0), min(source_img.shape[1], x1)
             crop_img = source_img[crop_y0:crop_y1, crop_x0:crop_x1]
 
-            # 🌟 IDマネージャーの判定（新ロジック）を実行！
+            # 🌟 IDマネージャーの判定を実行（カバンが映っている人はアーカイブしない）
             t1 = time.perf_counter()
-            id_result = id_manager.resolve(track_id, crop_img, live_track_ids)
+            id_result = id_manager.resolve(track_id, crop_img, live_track_ids, bag_tracker.bag_last_seen())
             t["reid"] += time.perf_counter() - t1
             
             foot_x = int((x0 + x1) / 2)
@@ -107,9 +120,16 @@ def process_frame(model, img, heatmap_generator, data_logger, show_heatmap=True)
                 "real_status": id_result.status,       # visualizer描画用（元のまま）
                 "label": id_result.label,              # visualizer描画用
                 "box": (x0, y0, x1, y1),
-                "score": float(score),
+                "score": score,
                 "foot_point": (foot_x, foot_y),
             })
+
+    # カバンを持ち主に紐づける（持ち物の一覧は zone_analytics 経由で CSV に、描画は visualizer に渡す）
+    t1 = time.perf_counter()
+    items_by_owner, bags_to_draw = bag_tracker.update(raw_tracks, bag_dets, source_img)
+    for track in raw_tracks:
+        track["items"] = items_by_owner.get(track["real_id"], [])
+    t["bag"] = time.perf_counter() - t1
 
     # ここで raw_tracks を zone_analytics に渡す。この中で logger に命令が飛ぶ！
     t1 = time.perf_counter()
@@ -117,7 +137,7 @@ def process_frame(model, img, heatmap_generator, data_logger, show_heatmap=True)
     t2 = time.perf_counter()
     annotated_img = heatmap_generator.apply(source_img, current_foot_positions, show=show_heatmap)
     t3 = time.perf_counter()
-    annotated_img = visualizer.draw(annotated_img, booths, annotated_tracks)
+    annotated_img = visualizer.draw(annotated_img, booths, annotated_tracks, bags_to_draw)
     t4 = time.perf_counter()
     t["zone"], t["heatmap"], t["draw"] = t2 - t1, t3 - t2, t4 - t3
 
@@ -134,4 +154,9 @@ def register_largest_as_staff(img, results):
     crop = img[max(0, y0):min(img.shape[0], y1), max(0, x0):min(img.shape[1], x1)]
     if crop.shape[0] == 0 or crop.shape[1] <= 10:
         return None
-    return id_manager.register_staff(reid.get_feature(crop), track_id)
+    old_id = id_manager.track_to_real_id.get(track_id)
+    new_staff_id = id_manager.register_staff(reid.get_feature(crop), track_id)
+    if old_id:
+        # 来場者として持っていたカバンもスタッフ ID に引き継ぐ
+        bag_tracker.rename_owner(old_id, new_staff_id)
+    return new_staff_id

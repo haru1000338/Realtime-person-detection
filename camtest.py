@@ -2,7 +2,7 @@ import cv2
 import time
 from ultralytics import YOLO
 
-from filter import process_frame, id_manager, register_largest_as_staff
+from filter import MODEL_PATH, bag_tracker, process_frame, id_manager, register_largest_as_staff
 from heatmap import HeatmapGenerator
 from logger import DataLogger
 
@@ -19,7 +19,7 @@ def main():
     # VIDEO_SOURCE = "test_movie/"  # testする動画ファイルを指定
     
     # 1. モデルとカメラの準備
-    model = YOLO("yolo26n.pt")
+    model = YOLO(MODEL_PATH)
     cap = cv2.VideoCapture(VIDEO_SOURCE)
 
     if not cap.isOpened():
@@ -116,6 +116,7 @@ def main():
                     
     finally:
         id_manager.save_features()
+        bag_tracker.save()
         cap.release()
         cv2.destroyAllWindows()
 

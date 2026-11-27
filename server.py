@@ -8,7 +8,7 @@ from fastapi.responses import StreamingResponse, HTMLResponse, JSONResponse
 from ultralytics import YOLO
 
 # AI推論用のモジュールをインポート
-from filter import process_frame, id_manager, register_largest_as_staff
+from filter import MODEL_PATH, bag_tracker, process_frame, id_manager, register_largest_as_staff
 from heatmap import HeatmapGenerator
 from logger import DataLogger
 
@@ -38,6 +38,9 @@ html_page = """
             .btn-orange:hover { background-color: #e68a00; transform: scale(1.05); }
             img { max-width: 90%; border: 3px solid #555; border-radius: 10px; box-shadow: 0 4px 8px rgba(0,0,0,0.5); }
             #status-msg { color: #00ffcc; font-weight: bold; height: 24px; margin-bottom: 10px; }
+            #lost-items { display: none; max-width: 90%; margin: 0 auto 15px; padding: 10px 15px; border: 2px solid #ff9800; border-radius: 8px; background-color: #3a2a10; color: #ffcc80; text-align: left; }
+            #lost-items h3 { margin: 0 0 6px; color: #ff9800; font-size: 16px; }
+            #lost-items ul { margin: 0; padding-left: 20px; }
         </style>
     </head>
     <body>
@@ -50,6 +53,11 @@ html_page = """
         </div>
         
         <div id="status-msg"></div>
+
+        <div id="lost-items">
+            <h3>👜 忘れ物の可能性</h3>
+            <ul id="lost-list"></ul>
+        </div>
         
         <img src="/video_feed" />
 
@@ -80,6 +88,27 @@ html_page = """
                 .then(data => { showMessage(data.message); })
                 .catch(error => { showMessage('⚠️ 通信エラーが発生しました'); });
             }
+
+            const CLASS_JA = { backpack: 'リュック', handbag: 'ハンドバッグ' };
+
+            function refreshLostItems() {
+                fetch('/api/lost_items')
+                .then(response => response.json())
+                .then(data => {
+                    const box = document.getElementById('lost-items');
+                    const list = document.getElementById('lost-list');
+                    list.innerHTML = '';
+                    data.items.forEach(item => {
+                        const li = document.createElement('li');
+                        li.textContent = `${item.real_id} の${CLASS_JA[item.class] || item.class}（持ち主が映らなくなってから ${item.minutes} 分）`;
+                        list.appendChild(li);
+                    });
+                    box.style.display = data.items.length ? 'block' : 'none';
+                })
+                .catch(() => {});
+            }
+            refreshLostItems();
+            setInterval(refreshLostItems, 3000);
 
             document.addEventListener('keydown', function(event) {
                 if (event.key === 's' || event.key === 'S') registerStaff();
@@ -115,6 +144,11 @@ async def api_toggle_metrics():
     state_str = "ON" if show_metrics_state else "OFF"
     return JSONResponse(content={"message": f"📊 デバッグ表示を {state_str} にしました。"})
 
+@app.get("/api/lost_items")
+async def api_lost_items():
+    """持ち主が映らないまま一定時間映り続けているカバンの一覧"""
+    return JSONResponse(content={"items": bag_tracker.lost_items()})
+
 @app.websocket("/ws/upload")
 async def websocket_endpoint(websocket: WebSocket):
     await websocket.accept()
@@ -135,7 +169,7 @@ async def generate_frames(request: Request):
     global latest_raw_frame, trigger_register
     global show_heatmap_state, show_metrics_state
     
-    model = YOLO("yolo26s.pt")
+    model = YOLO(MODEL_PATH)
     heatmap_generator = HeatmapGenerator()
     data_logger = DataLogger()
 
@@ -207,6 +241,7 @@ async def generate_frames(request: Request):
     finally:
         print("💾 リソースを解放して終了します...")
         id_manager.save_features()
+        bag_tracker.save()
 
 @app.get("/video_feed")
 async def video_feed(request: Request):

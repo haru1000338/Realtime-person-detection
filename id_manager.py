@@ -15,7 +15,8 @@ class IDMatchResult:
     score: float = 0.0
 
 class IDManager:
-    def __init__(self, similarity_threshold=0.70, timeout_seconds=1800, visitor_path="visitor_features.pt", staff_path="staff_features.pt"):
+    def __init__(self, similarity_threshold=0.70, timeout_seconds=1800, visitor_path="visitor_features.pt", staff_path="staff_features.pt",
+                 archive_hold_max_seconds=7200):
         # 🎯 判定のライン（これを超えたら同一人物）
         self.similarity_threshold = similarity_threshold
         
@@ -33,6 +34,8 @@ class IDManager:
         self.POOL_UPDATE_INTERVAL = 30
 
         self.timeout_seconds = timeout_seconds
+        # カバンが映っていることを理由にアーカイブを止める上限（持ち主が最後に見えてからの秒数）
+        self.archive_hold_max_seconds = archive_hold_max_seconds
         self.visitor_path = visitor_path
         self.staff_path = staff_path
 
@@ -57,9 +60,17 @@ class IDManager:
         self.next_real_id += 1
         return real_id
     
-    def _clean_expired_sessions(self, current_time):
+    def _clean_expired_sessions(self, current_time, bag_last_seen=None):
+        """一定時間見えなかった来場者をアーカイブする
+
+        bag_last_seen（{ real_id: カバンが最後に見えた時刻 }）を渡すと、その人のカバンが映っている間は
+        アーカイブしない。持ち主が戻ってきたときに同じ real_id で照合し、カバンとつなげるため。
+        ただし持ち主が最後に見えてから archive_hold_max_seconds を超えたらアーカイブする
+        """
+        bag_last_seen = bag_last_seen or {}
         expired_ids = [rid for rid, last_time in self.last_seen.items()
-                       if current_time - last_time > self.timeout_seconds]
+                       if current_time - max(last_time, bag_last_seen.get(rid, 0.0)) > self.timeout_seconds
+                       or current_time - last_time > self.archive_hold_max_seconds]
 
         for real_id in expired_ids:
             # スタッフはアーカイブしない
@@ -184,9 +195,9 @@ class IDManager:
             return feature
         return None
 
-    def resolve(self, track_id, crop_img, live_track_ids=()):
+    def resolve(self, track_id, crop_img, live_track_ids=(), bag_last_seen=None):
         current_time = time.time()
-        self._clean_expired_sessions(current_time)
+        self._clean_expired_sessions(current_time, bag_last_seen)
 
         # トラック年齢の更新と仮IDの発行
         if track_id not in self.track_age:
