@@ -1,3 +1,4 @@
+import contextlib
 import os
 import socket
 import cv2
@@ -14,7 +15,19 @@ from filter import MODEL_PATH, bag_tracker, process_frame, id_manager, register_
 from heatmap import HeatmapGenerator
 from logger import DataLogger
 
-app = FastAPI()
+@contextlib.asynccontextmanager
+async def lifespan(app):
+    # カメラの映像を処理するループは、サーバー全体で 1 つだけ動かす（タブの数とは関係なく）
+    task = asyncio.create_task(processing_loop())
+    try:
+        yield
+    finally:
+        global stopping
+        stopping = True
+        await task
+
+
+app = FastAPI(lifespan=lifespan)
 
 latest_raw_frame = None
 trigger_register = False  # 🌟 Webボタンが押されたかを判定するフラグ
@@ -183,10 +196,29 @@ async def websocket_endpoint(websocket: WebSocket):
     print("🔌 サーバー停止のため、カメラとの通信を閉じました。")
 
 # --- 2. 映像とAI処理を回し続けるエンジン ---
-async def generate_frames(request: Request):
+# 処理済みの最新フレーム（JPEG）。processing_loop が 1 枚処理するたびに差し替え、
+# 開いているすべてのタブ（/video_feed）が同じものを受け取る
+latest_jpeg = None
+frame_ready = asyncio.Event()  # 新しいフレームができたら set し、次の Event に差し替える
+
+
+def _publish(jpeg):
+    """処理済みフレームを差し替え、待っているすべてのタブを起こす"""
+    global latest_jpeg, frame_ready
+    latest_jpeg = jpeg
+    ready, frame_ready = frame_ready, asyncio.Event()
+    ready.set()
+
+
+async def processing_loop():
+    """カメラから届いた最新の 1 枚を処理し続ける（サーバー全体で 1 つ）
+
+    以前は /video_feed（ブラウザのタブ）ごとにこのループとモデルを作っていたため、
+    タブが増えるとカメラのフレームをタブ同士で取り合い、各タブのコマ数が 1/タブ数 に減っていた。
+    また、ブラウザを開いていない間は処理も記録もされなかった。
+    """
     global latest_raw_frame, trigger_register
-    global show_heatmap_state, show_metrics_state
-    
+
     model = YOLO(MODEL_PATH)
     heatmap_generator = HeatmapGenerator()
     data_logger = DataLogger()
@@ -196,30 +228,26 @@ async def generate_frames(request: Request):
 
     try:
         while not stopping:
-            if await request.is_disconnected():
-                print("🔌 ブラウザとの通信が切断されました。")
-                break
-
             if latest_raw_frame is None:
-                await asyncio.sleep(0.01)
+                await asyncio.sleep(0.005)
                 continue
 
-            frame_to_process = latest_raw_frame.copy()
-            latest_raw_frame = None 
+            frame_to_process = latest_raw_frame
+            latest_raw_frame = None
 
-            frame_start = time.perf_counter()
             capture_time = time.perf_counter()
 
-            annotated_frame, results = process_frame(
-                model, frame_to_process, heatmap_generator, data_logger,
-                show_heatmap=show_heatmap_state
+            # 推論は別スレッドで行い、その間も配信や API の応答を止めない
+            annotated_frame, results = await asyncio.to_thread(
+                process_frame, model, frame_to_process, heatmap_generator, data_logger,
+                show_heatmap=show_heatmap_state,
             )
 
             if trigger_register:
                 trigger_register = False
                 print("\n📸 Webからスタッフ登録ボタンが押されました！")
                 # 追跡中で最も大きく映っている人物を、track_id ごと登録する
-                new_staff_id = register_largest_as_staff(frame_to_process, results)
+                new_staff_id = await asyncio.to_thread(register_largest_as_staff, frame_to_process, results)
                 if new_staff_id:
                     print(f"✅ 【登録完了】Webからスタッフ {new_staff_id} を登録しました！")
                     cv2.rectangle(annotated_frame, (0, 0), (annotated_frame.shape[1], annotated_frame.shape[0]), (0, 255, 0), -1)
@@ -228,7 +256,6 @@ async def generate_frames(request: Request):
 
             display_time = time.perf_counter()
             processing_ms = (display_time - capture_time) * 1000.0
-            frame_ms = (display_time - frame_start) * 1000.0
             time_diff = display_time - prev_display_time
             actual_fps = 1.0 / time_diff if time_diff > 0 else 0.0
             prev_display_time = display_time
@@ -240,23 +267,16 @@ async def generate_frames(request: Request):
                 y += 40
                 cv2.putText(annotated_frame, f"Process: {processing_ms:.1f} ms", (10, y), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2)
                 y += 40
-                cv2.putText(annotated_frame, f"Loop: {frame_ms:.1f} ms", (10, y), cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 0, 0), 2)
-                y += 40
                 cv2.putText(annotated_frame, f"FPS: {actual_fps:.1f}", (10, y), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 2)
                 y += 40
                 cv2.putText(annotated_frame, f"Lag vs camera: {lag_ms:.1f} ms", (10, y), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 255), 2)
 
-            ret, buffer = cv2.imencode('.jpg', annotated_frame)
-            frame_bytes = buffer.tobytes()
-
-            yield (b'--frame\r\n'
-                   b'Content-Type: image/jpeg\r\n\r\n' + frame_bytes + b'\r\n')
-            
-            await asyncio.sleep(0.001) 
-            
+            # JPEG への変換も 1 フレームにつき 1 回だけ（タブの数だけ繰り返さない）
+            ok, buffer = cv2.imencode('.jpg', annotated_frame)
+            if ok:
+                _publish(buffer.tobytes())
     finally:
-        # CancelledError は握りつぶさずに上へ流す（握りつぶすと終了処理が進まない）
-        print("💾 映像の配信を終了し、特徴量を保存します...")
+        print("💾 映像の処理を終了し、特徴量を保存します...")
         save_state()
 
 
@@ -264,9 +284,27 @@ def save_state():
     id_manager.save_features()
     bag_tracker.save()
 
+
+async def stream_frames(request: Request):
+    """1 つのタブに、処理済みの最新フレームを届け続ける（推論はしない）"""
+    try:
+        while not stopping:
+            ready = frame_ready
+            try:
+                # 停止の指示とタブの切断に気づけるよう、0.5 秒ごとに区切って待つ
+                await asyncio.wait_for(ready.wait(), timeout=0.5)
+            except asyncio.TimeoutError:
+                if await request.is_disconnected():
+                    break
+                continue
+            yield (b'--frame\r\n'
+                   b'Content-Type: image/jpeg\r\n\r\n' + latest_jpeg + b'\r\n')
+    finally:
+        print("🔌 ブラウザとの通信が切断されました。")
+
 @app.get("/video_feed")
 async def video_feed(request: Request):
-    return StreamingResponse(generate_frames(request), media_type="multipart/x-mixed-replace; boundary=frame")
+    return StreamingResponse(stream_frames(request), media_type="multipart/x-mixed-replace; boundary=frame")
 
 # --- 接続先の表示 ---
 # コンテナ内から見える IP・ポートは外（カメラPC）から使うものと違うため、
