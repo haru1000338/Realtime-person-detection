@@ -182,6 +182,18 @@ class UnownedBag:
         self.rel = {}                      # { track_id: 直近の相対位置 }
         self.feature = None
         self.logged_unassigned = False
+        self.from_background = False       # 所持者不明のカバンが動かされたもの（持ち主を決めない）
+
+
+class BackgroundBag:
+    """起動直後から置いてあるカバン（持ち主は決めず「所持者不明」として表示だけする）"""
+
+    def __init__(self, uid, cls, box, now):
+        self.uid = uid               # U1, U2, ...
+        self.cls = cls
+        self.box = tuple(box)        # 登録した位置（この位置との IoU で対応づける）
+        self.cur_box = tuple(box)    # 直近に検出された位置（描画用）
+        self.last_seen = now
 
 
 # ---------------------------------------------------------------- 本体
@@ -192,12 +204,14 @@ class BagTracker:
         self.state_path = state_path
         self.events_path = events_path
         self.lost_dir = lost_dir
-        self.start_time = time.time() if start_time is None else start_time
+        # 「起動直後」の基準。省略時は最初のフレームを処理した時刻にする
+        # （サーバーの起動からカメラがつながるまでの時間を数えないため）
+        self.start_time = start_time
         self.frame = 0
 
         self.owned = {}        # { real_id: [OwnedBag, ...] }
         self.unowned = []      # [UnownedBag]
-        self.background = []   # [(cls, box)]
+        self.background = []   # [BackgroundBag] 起動直後から置いてあるカバン（所持者不明）
 
         self.track_first_seen = {}   # { track_id: 初めて映った時刻 }
         self.track_confirmed = {}    # { track_id: (照合が確定した時刻, real_id, 入場として扱うか) }
@@ -215,12 +229,14 @@ class BagTracker:
         戻り値: (items_by_real_id, bags_to_draw)
         """
         now = time.time() if now is None else now
+        if self.start_time is None:
+            self.start_time = now
         self.frame += 1
 
         dets = [(int(c), tuple(float(v) for v in b), float(conf)) for c, b, conf in detections
                 if int(c) in CLASS_PARAMS and conf >= CLASS_PARAMS[int(c)]["conf"]]
         dets = [(c, b) for c, b, _ in self._merge_cross_class(dets)]
-        dets = [d for d in dets if not self._is_background(d)]
+        dets = [d for d in dets if not self._match_background(d, now)]
 
         self._update_person_states(persons, now)
         confirmed = {p["real_id"]: p for p in persons if p["status"] in CONFIRMED_STATUSES}
@@ -454,9 +470,17 @@ class BagTracker:
                 kept.append(d)
         return kept
 
-    def _is_background(self, det):
-        cls, box = det
-        return any(iou(box, bg) >= STATIC_IOU for c, bg in self.background if c == cls)
+    def _match_background(self, det, now):
+        """起動直後から置いてあるカバンの検出なら、その位置と時刻を更新して True を返す
+
+        同じ物がフレームによって backpack と handbag に分かれて検出されるため、クラスは問わない
+        """
+        _, box = det
+        for bg in self.background:
+            if iou(box, bg.box) >= STATIC_IOU:
+                bg.cur_box, bg.last_seen = box, now
+                return True
+        return False
 
     def _update_unowned(self, persons, dets, img, now):
         # 前フレームの検出と IoU で対応づける
@@ -471,6 +495,8 @@ class BagTracker:
                     best, best_obj = s, obj
             if best_obj is None:
                 best_obj = UnownedBag(cls, box, self.frame)
+                # 所持者不明のカバンの位置から動き出したものは、誰が持っても持ち主にしない
+                best_obj.from_background = any(iou(box, bg.cur_box) >= TENTATIVE_IOU for bg in self.background)
                 self.unowned.append(best_obj)
             else:
                 best_obj.hits.append(1)
@@ -497,12 +523,19 @@ class BagTracker:
                 return
             obj.confirmed = True
 
+        # 起動直後から映っているカバンは、近くに人がいてもいなくても持ち主を決めない（P3・P4）。
+        # 「所持者不明」として登録し、見えている間は表示する（後から誰かが持っても持ち主にしない）
+        if now < self.start_time + BG_SEC:
+            bg = BackgroundBag(f"U{len(self.background) + 1}", obj.cls, obj.box, now)
+            self.background.append(bg)
+            self.unowned.remove(obj)
+            self._log_event("background", "", bg.cls, bg.box, now, bag_id=bg.uid)
+            return
+
+        if obj.from_background:
+            return
         owner = self._owner_candidate(obj.box, persons)
         if owner is None:
-            # 起動直後に近くに人がいないカバンは背景として登録する
-            if now < self.start_time + BG_SEC:
-                self.background.append((obj.cls, obj.box))
-                self.unowned.remove(obj)
             return
 
         obj.observed += 1
@@ -595,6 +628,10 @@ class BagTracker:
                 minutes = int((now - b.owner_absent_since) // 60) if b.owner_absent_since else 0
                 out.append({"box": tuple(int(v) for v in b.box), "owner": b.owner,
                             "label": f"{b.owner} {BAG_CLASSES[b.cls]}", "style": style, "minutes": minutes})
+        for bg in self.background:
+            if now - bg.last_seen <= 1.0:  # 見えている間だけ（持ち去られた・隠れたら消える）
+                out.append({"box": tuple(int(v) for v in bg.cur_box), "owner": None,
+                            "label": f"Unknown {BAG_CLASSES[bg.cls]}", "style": "unknown", "minutes": 0})
         return out
 
     def _save_lost_crop(self, bag, img):

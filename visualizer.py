@@ -5,6 +5,7 @@ import numpy as np
 STAFF_COLOR = (255, 100, 0)  # スタッフ：明るい青色 (B, G, R)
 VISITOR_COLOR = (0, 0, 255)  # 来場者：赤
 LOST_COLOR = (0, 165, 255)   # 忘れ物の可能性：オレンジ
+UNKNOWN_COLOR = (160, 160, 160)  # 所持者不明（起動時から置いてあるカバン）：灰色
 
 
 def _owner_color(real_id):
@@ -78,6 +79,10 @@ class Visualizer:
                 cv2.rectangle(output, (x0, y0), (x1, y1), LOST_COLOR, 4)
                 cv2.putText(output, f"LOST? {bag['label']} {bag['minutes']}min", (x0, max(15, y0 - 10)),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.7, LOST_COLOR, 2)
+                continue
+            if bag["style"] == "unknown":
+                cv2.rectangle(output, (x0, y0), (x1, y1), UNKNOWN_COLOR, 1)
+                cv2.putText(output, bag["label"], (x0, max(15, y0 - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, UNKNOWN_COLOR, 1)
                 continue
             color = _owner_color(bag["owner"])
             if bag["style"] == "dashed":
