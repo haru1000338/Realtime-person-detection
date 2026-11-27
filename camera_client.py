@@ -1,18 +1,11 @@
 """カメラの映像を JPEG にして server.py（/ws/upload）へ送り続ける
 
+実行条件は下の「設定」の変数を書き換えて変える。実行は python camera_client.py のみ。
+（接続先だけは引数でも渡せる: python camera_client.py 133.72.132.28:18011）
+
 カメラは MJPEG で開く。USB カメラの多くは、非圧縮（YUYV）だと 1280x720 で 10fps しか出ないが、
 MJPEG（カメラの中で圧縮する方式）なら 30fps を出せるため。
-
-使い方:
-    python camera_client.py <接続先>                    # カメラ 0 番を 1280x720・30fps で送る
-    python camera_client.py <接続先> --camera 1         # 別のカメラ（内蔵と USB の切り替えなど）
-    python camera_client.py <接続先> --source <URL/動画> # 配信 URL や動画ファイルを送る（検証用）
-
-<接続先> は server.py の起動時に表示される「カメラの接続先」。
-ws:// と /ws/upload は省略できる（例: 133.72.132.28:18011）。省略時は環境変数 SERVER_URI、
-それも無ければ ws://localhost:8000/ws/upload。
 """
-import argparse
 import asyncio
 import os
 import sys
@@ -21,7 +14,23 @@ import time
 import cv2
 import websockets
 
-DEFAULT_SERVER_URI = "ws://localhost:8000/ws/upload"
+# ===================== 設定（ここを書き換えて実行条件を変える） =====================
+# 接続先。server.py の起動時に表示される「カメラの接続先」。ws:// と /ws/upload は省略可
+SERVER_URI = "ws://localhost:8000/ws/upload"
+
+# 入力。数字ならカメラの番号（内蔵カメラと USB カメラの切り替えなど）。
+# 文字列なら配信 URL か動画ファイル（例: "http://192.168.0.21:20240/?action=stream"、"tests/sample.avi"）
+VIDEO_SOURCE = 0
+
+# カメラに要求する解像度と fps（VIDEO_SOURCE がカメラの番号のときだけ使う）
+WIDTH = 1280
+HEIGHT = 720
+FPS = 30
+
+# 送る JPEG の画質 1-100。通信が追いつかない（送信の fps が下がる）ときは下げる
+JPEG_QUALITY = 70
+# ==================================================================================
+
 STATS_INTERVAL_SEC = 5.0  # 取得・送信の fps を表示する間隔
 
 
@@ -29,7 +38,7 @@ def resolve_server_uri(value):
     """"host:port" だけでも受け付け、ws://host:port/ws/upload の形にそろえる"""
     value = value.strip()
     if not value:
-        return DEFAULT_SERVER_URI
+        value = SERVER_URI
     if "://" not in value:
         value = "ws://" + value
     if value.rstrip("/").count("/") == 2:  # パスが無い（ws://host:port）
@@ -63,7 +72,7 @@ def open_camera(index, width, height, fps):
     if got_fourcc != "MJPG":
         print("⚠️ MJPEG で開けませんでした。解像度によっては fps が大きく下がります（YUYV の 720p は 10fps など）。")
     if (got_w, got_h) != (width, height):
-        print("⚠️ 要求した解像度になっていません。カメラが対応する解像度を --width/--height で指定してください。")
+        print("⚠️ 要求した解像度になっていません。カメラが対応する解像度を WIDTH / HEIGHT に指定してください。")
     return cap
 
 
@@ -124,38 +133,23 @@ async def stream(cap, server_uri, quality, pace_fps):
         await asyncio.sleep(2)
 
 
-def parse_args():
-    p = argparse.ArgumentParser(description="カメラの映像を server.py へ送る")
-    p.add_argument("server", nargs="?", default=os.environ.get("SERVER_URI", ""),
-                   help="接続先（例: 133.72.132.28:18011）。省略時は環境変数 SERVER_URI か localhost:8000")
-    p.add_argument("--camera", type=int, default=0, help="カメラの番号（既定: 0）")
-    p.add_argument("--width", type=int, default=1280)
-    p.add_argument("--height", type=int, default=720)
-    p.add_argument("--fps", type=int, default=30)
-    p.add_argument("--quality", type=int, default=70,
-                   help="送る JPEG の画質 1-100（既定: 70）。通信が追いつかないときは下げる")
-    p.add_argument("--source", help="カメラの代わりに使う配信 URL か動画ファイル（検証用）")
-    return p.parse_args()
-
-
 async def main():
-    args = parse_args()
-    server_uri = resolve_server_uri(args.server)
+    server_uri = resolve_server_uri(sys.argv[1] if len(sys.argv) > 1 else "")
 
     pace_fps = 0.0
-    if args.source:
-        cap = open_source(args.source)
-        if cap is not None and os.path.isfile(args.source):
-            pace_fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    if isinstance(VIDEO_SOURCE, int):
+        cap = open_camera(VIDEO_SOURCE, WIDTH, HEIGHT, FPS)
     else:
-        cap = open_camera(args.camera, args.width, args.height, args.fps)
+        cap = open_source(VIDEO_SOURCE)
+        if cap is not None and os.path.isfile(VIDEO_SOURCE):
+            pace_fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
     if cap is None:
-        print("❌ エラー: カメラ（入力）を開けませんでした。--camera の番号を確かめてください。")
+        print("❌ エラー: カメラ（入力）を開けませんでした。VIDEO_SOURCE を確かめてください。")
         return
 
     print(f"🎥 サーバー({server_uri})へ映像を送ります...")
     try:
-        await stream(cap, server_uri, args.quality, pace_fps)
+        await stream(cap, server_uri, JPEG_QUALITY, pace_fps)
     finally:
         cap.release()
 
