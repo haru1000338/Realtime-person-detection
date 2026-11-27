@@ -19,6 +19,11 @@ app = FastAPI()
 latest_raw_frame = None
 trigger_register = False  # 🌟 Webボタンが押されたかを判定するフラグ
 
+# 停止の指示（Ctrl+C / SIGTERM）を受けたら True にする。
+# 映像の配信（/video_feed）とカメラの受信（/ws/upload）は終わりのないループなので、
+# これを見て自分から抜けないと uvicorn が「接続が閉じるのを待つ」状態で止まり続ける
+stopping = False
+
 # 🌟 NEW: UIトグル用のグローバル状態
 show_heatmap_state = True
 show_metrics_state = False
@@ -157,14 +162,25 @@ async def websocket_endpoint(websocket: WebSocket):
     global latest_raw_frame
     print("✅ カメラからの専用回線（WebSocket）が繋がりました！")
     try:
-        while True:
-            data = await websocket.receive_bytes()
+        while not stopping:
+            try:
+                # 停止の指示に気づけるよう、受信を 0.5 秒ごとに区切る
+                data = await asyncio.wait_for(websocket.receive_bytes(), timeout=0.5)
+            except asyncio.TimeoutError:
+                continue
             nparr = np.frombuffer(data, np.uint8)
             img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
             if img is not None:
                 latest_raw_frame = img
     except WebSocketDisconnect:
         print("🔌 カメラとの通信が切断されました。")
+        return
+    # サーバー停止のため、こちらから閉じる（1001 = Going Away）
+    try:
+        await websocket.close(code=1001)
+    except Exception:
+        pass
+    print("🔌 サーバー停止のため、カメラとの通信を閉じました。")
 
 # --- 2. 映像とAI処理を回し続けるエンジン ---
 async def generate_frames(request: Request):
@@ -179,7 +195,7 @@ async def generate_frames(request: Request):
     target_frame_ms = 33.3  # 約30FPSを想定
 
     try:
-        while True:
+        while not stopping:
             if await request.is_disconnected():
                 print("🔌 ブラウザとの通信が切断されました。")
                 break
@@ -238,12 +254,15 @@ async def generate_frames(request: Request):
             
             await asyncio.sleep(0.001) 
             
-    except asyncio.CancelledError:
-        print("🛑 サーバーの終了命令を受け取りました。")
     finally:
-        print("💾 リソースを解放して終了します...")
-        id_manager.save_features()
-        bag_tracker.save()
+        # CancelledError は握りつぶさずに上へ流す（握りつぶすと終了処理が進まない）
+        print("💾 映像の配信を終了し、特徴量を保存します...")
+        save_state()
+
+
+def save_state():
+    id_manager.save_features()
+    bag_tracker.save()
 
 @app.get("/video_feed")
 async def video_feed(request: Request):
@@ -290,7 +309,29 @@ def print_endpoints():
         print("   例: docker exec -it -e PUBLIC_URL=<ホストIP>:<公開ポート> <コンテナ名> python server.py")
 
 
+class Server(uvicorn.Server):
+    """停止の指示を受けたら、配信・受信のループにも知らせる uvicorn サーバー
+
+    1回目の Ctrl+C: ループを抜けて接続を閉じ、特徴量を保存して終了する（通常は1秒以内）
+    2回目の Ctrl+C: 待たずに強制終了する（uvicorn の標準動作）
+    """
+
+    def handle_exit(self, sig, frame):
+        global stopping
+        if not stopping:
+            print("\n🛑 停止の指示を受け取りました。接続を閉じて終了します...（もう一度 Ctrl+C で強制終了）")
+        stopping = True
+        super().handle_exit(sig, frame)
+
+
 if __name__ == "__main__":
     print("🚀 Webサーバーを起動します...")
     print_endpoints()
-    uvicorn.run(app, host="0.0.0.0", port=SERVER_PORT)
+    # 万一ループが抜けられなくても、5秒待ったら残りの処理を打ち切って終了する
+    config = uvicorn.Config(app, host="0.0.0.0", port=SERVER_PORT, timeout_graceful_shutdown=5)
+    try:
+        Server(config).run()
+    finally:
+        # 強制終了（2回目の Ctrl+C）でもここは通るので、最後に必ず保存する
+        save_state()
+        print("✅ サーバーを終了しました。")
