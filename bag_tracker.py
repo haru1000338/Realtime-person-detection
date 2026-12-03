@@ -18,18 +18,23 @@ BAG_CLASSES = {24: "backpack", 26: "handbag"}
 
 # クラスごとに変える値（将来スマートフォン等を加えるときはここに1行足す）
 CLASS_PARAMS = {
-    24: {"conf": 0.3, "confirm_k": 3, "confirm_n": 5, "lock_ratio": 0.6, "reacq_ratio": 0.6},
-    26: {"conf": 0.3, "confirm_k": 3, "confirm_n": 5, "lock_ratio": 0.6, "reacq_ratio": 0.6},
+    24: {"conf": 0.3, "confirm_k": 3, "confirm_n": 5, "reacq_ratio": 0.6},
+    26: {"conf": 0.3, "confirm_k": 3, "confirm_n": 5, "reacq_ratio": 0.6},
 }
 
 BG_SEC = 5.0               # 起動直後に背景を登録する期間
-ENTRY_SEC = 2.0            # 入場（照合確定）後に持ち主を判定する期間
 CONTAIN_TH = 0.5           # 包含率で候補とする下限
 DIST_RATIO = 0.3           # 距離で候補とする上限（人物の枠の高さに対する比）
 AMBIGUOUS_RANGE = (0.7, 1.4)  # 2人の距離の比がこの範囲なら、どちらにも投票しない
-LOCK_MIN_FRAMES = 10       # ロックの判定に必要な最小の観測フレーム数
-MOVE_MIN_RATIO = 0.3       # 「一緒に動いた」とみなす画面上の移動量の下限（人物の枠の高さに対する比）
-REL_STD_MAX = 0.25         # 「一緒に動いた」とみなす相対位置のばらつきの上限
+# 持ち主の決め方（設計書 §5.2）。人ごとに「一緒に動いた時間」と「近くにいた時間」を秒で数える
+OWNER_MOVE_SEC = 2.0       # 持ち主にするのに必要な一緒に動いた時間
+MOVE_WINDOW_SEC = 1.0      # 一緒に動いたかを判定する直近の時間
+MOVE_STEP_RATIO = 0.1      # MOVE_WINDOW_SEC の間に動いたとみなす移動量の下限（人物の枠の高さに対する比）
+REL_STD_MAX = 0.25         # 一緒に動いたとみなす相対位置のばらつきの上限
+PROVISIONAL_NEAR_SEC = 10.0  # 仮の持ち主にするのに必要な近くにいた時間
+PROVISIONAL_RATIO = 2.0    # 仮の持ち主の近くにいた時間が、2 番目の人の何倍以上必要か
+OWNER_SWITCH_MARGIN_SEC = 2.0  # 持ち主を入れ替えるのに必要な一緒に動いた時間の差
+DT_MAX = 0.5               # 1 フレームで足す時間の上限（通信の途切れで一度に大きく増えないように）
 MATCH_IOU = 0.3            # with_owner の推定位置との IoU 下限
 STATIC_IOU = 0.5           # 固定位置（最後に見えた位置・背景）との IoU 下限
 TENTATIVE_IOU = 0.3        # 仮検出どうしを同じ物とみなす IoU 下限
@@ -40,7 +45,7 @@ FEAT_DIVERSITY = 0.95      # これ以上似ている特徴量はプールに足
 MAX_FEATURES = 3           # 1つのカバンが持つ特徴量の最大数
 EMA_ALPHA = 0.3            # 相対位置の更新の速さ
 MAX_MISS = 30              # occluded の推定位置を描くフレーム数
-UNOWNED_DROP_FRAMES = 30   # 持ち主の付かない検出を捨てるまでの未検出フレーム数
+UNOWNED_DROP_SEC = 5.0     # 持ち主の付かない検出を捨てるまでの時間（数えた時間も捨てる）
 GAP_SEC = 60.0             # owner_absent で見失いを許す時間
 LOST_SUSPECT_SEC = 1200.0  # 忘れ物の可能性とするまでの時間
 
@@ -115,6 +120,72 @@ def feature_sim(feat, pool):
     return max(float(cv2.compareHist(feat, f, cv2.HISTCMP_CORREL)) for f in pool)
 
 
+# ---------------------------------------------------------------- 持ち主の時間
+
+class OwnerClock:
+    """カバン 1 つについて、人ごとの「一緒に動いた時間」と「近くにいた時間」を数える
+
+    人の名前（pid）は照合が確定していれば real_id、照合待ちなら "t:<track_id>"
+    """
+
+    def __init__(self):
+        self.move_sec = {}
+        self.near_sec = {}
+        self.samples = {}   # { pid: deque[(時刻, カバンの中心, 相対位置の中心, 人物の枠の高さ)] }
+
+    def add(self, pid, now, dt, bag_box, person_box):
+        """pid がこのフレームの持ち主の候補だったときに呼ぶ。一緒に動いたなら True"""
+        self.near_sec[pid] = self.near_sec.get(pid, 0.0) + dt
+        rel = to_rel(bag_box, person_box)
+        q = self.samples.setdefault(pid, deque())
+        q.append((now, center(bag_box), ((rel[0] + rel[2]) / 2, (rel[1] + rel[3]) / 2), box_h(person_box)))
+        while q and now - q[0][0] > MOVE_WINDOW_SEC:
+            q.popleft()
+        if len(q) < 2:
+            return False
+        abs_c = np.array([x[1] for x in q])
+        rel_c = np.array([x[2] for x in q])
+        h = float(np.mean([x[3] for x in q]))
+        moved = float(np.max(np.ptp(abs_c, axis=0))) >= MOVE_STEP_RATIO * h
+        steady = float(np.max(np.std(rel_c, axis=0))) <= REL_STD_MAX
+        if moved and steady:
+            self.move_sec[pid] = self.move_sec.get(pid, 0.0) + dt
+            return True
+        return False
+
+    def rename(self, old, new):
+        for d in (self.move_sec, self.near_sec):
+            if old in d:
+                d[new] = d.get(new, 0.0) + d.pop(old)
+        if old in self.samples:
+            self.samples[new] = self.samples.pop(old)
+
+    def best_move(self):
+        """一緒に動いた時間が最も長い (pid, 秒)。誰もいなければ (None, 0)"""
+        if not self.move_sec:
+            return None, 0.0
+        pid = max(self.move_sec, key=self.move_sec.get)
+        return pid, self.move_sec[pid]
+
+    def provisional(self):
+        """仮の持ち主にできる pid（条件を満たさなければ None）"""
+        ranked = sorted(self.near_sec.items(), key=lambda kv: -kv[1])
+        if not ranked or ranked[0][1] < PROVISIONAL_NEAR_SEC:
+            return None
+        second = ranked[1][1] if len(ranked) >= 2 else 0.0
+        return ranked[0][0] if ranked[0][1] >= PROVISIONAL_RATIO * second else None
+
+    def to_dict(self):
+        return {"move_sec": dict(self.move_sec), "near_sec": dict(self.near_sec)}
+
+    @classmethod
+    def from_dict(cls, d):
+        c = cls()
+        c.move_sec = dict(d.get("move_sec", {}))
+        c.near_sec = dict(d.get("near_sec", {}))
+        return c
+
+
 # ---------------------------------------------------------------- データ
 
 class OwnedBag:
@@ -132,6 +203,8 @@ class OwnedBag:
         self.missed = 0
         self.lost_since = None
         self.bag_id = ""
+        self.provisional = False   # 近くにいた時間だけで決めた仮の持ち主か
+        self.clock = OwnerClock()
 
     @property
     def is_staff(self):
@@ -150,13 +223,14 @@ class OwnedBag:
     def to_dict(self):
         return {k: getattr(self, k) for k in
                 ("owner", "cls", "rel", "box", "state", "features", "last_seen",
-                 "owner_absent_since", "lost_since", "bag_id")}
+                 "owner_absent_since", "lost_since", "bag_id", "provisional")} | {"clock": self.clock.to_dict()}
 
     @classmethod
     def from_dict(cls, d):
         bag = cls(d["owner"], d["cls"], np.asarray(d["rel"], dtype=np.float32), d["box"], d["last_seen"])
-        for k in ("state", "features", "owner_absent_since", "lost_since", "bag_id"):
+        for k in ("state", "features", "owner_absent_since", "lost_since", "bag_id", "provisional"):
             setattr(bag, k, d.get(k, getattr(bag, k)))
+        bag.clock = OwnerClock.from_dict(d.get("clock", {}))
         # 再起動後は人物の追跡がやり直しになる。置かれていたカバンは固定位置での対応づけを続け、
         # 持たれていたカバンは隠れている扱いにして、持ち主が戻ったときの再検出に任せる
         if bag.state not in ("owner_absent", "lost_suspected", "gone"):
@@ -168,7 +242,7 @@ class OwnedBag:
 class UnownedBag:
     """持ち主がまだ決まっていない検出（仮検出・候補）"""
 
-    def __init__(self, cls, box, frame):
+    def __init__(self, cls, box, frame, now):
         self.cls = cls
         self.box = tuple(box)
         n = CLASS_PARAMS[cls]["confirm_n"]
@@ -176,13 +250,11 @@ class UnownedBag:
         self.confirmed = False
         self.first_frame = frame
         self.last_frame = frame
-        self.observed = 0                  # 本物とみなしてから検出されたフレーム数
-        self.votes = {}                    # { track_id: 候補に選ばれた回数 }
-        self.samples = {}                  # { track_id: [(画面上の中心, 相対位置の中心, 人物の高さ)] }
-        self.rel = {}                      # { track_id: 直近の相対位置 }
-        self.feature = None
+        self.last_seen = now
+        self.clock = OwnerClock()
         self.logged_unassigned = False
         self.from_background = False       # 所持者不明のカバンが動かされたもの（持ち主を決めない）
+        self.origin = None                 # 持ち主の決まったカバンの位置から動き出したもの（そのカバン）
 
 
 class BackgroundBag:
@@ -211,10 +283,11 @@ class BagTracker:
 
         self.owned = {}        # { real_id: [OwnedBag, ...] }
         self.unowned = []      # [UnownedBag]
+        self.unowned_locked = []  # このフレームで持ち主が決まった・所持者不明にした検出（フレームの最後に外す）
         self.background = []   # [BackgroundBag] 起動直後から置いてあるカバン（所持者不明）
 
-        self.track_first_seen = {}   # { track_id: 初めて映った時刻 }
-        self.track_confirmed = {}    # { track_id: (照合が確定した時刻, real_id, 入場として扱うか) }
+        self.track_rid = {}          # { track_id: 照合が確定した real_id }（照合待ちの間に数えた時間を移すため）
+        self.last_now = None
 
         self.prof = {"feat_n": 0}
         self.load()
@@ -238,21 +311,26 @@ class BagTracker:
         dets = [(c, b) for c, b, _ in self._merge_cross_class(dets)]
         dets = [d for d in dets if not self._match_background(d, now)]
 
-        self._update_person_states(persons, now)
+        dt = 0.0 if self.last_now is None else min(max(now - self.last_now, 0.0), DT_MAX)
+        self.last_now = now
+
+        self._update_person_states(persons)
         confirmed = {p["real_id"]: p for p in persons if p["status"] in CONFIRMED_STATUSES}
         used = set()
 
         self._match_with_owner(confirmed, dets, used, img, now)
         self._match_owner_absent(confirmed, dets, used, img, now)
         self._reacquire(confirmed, dets, used, img, now)
+        self._update_owned_clocks(persons, img, now, dt)
         remaining = [d for i, d in enumerate(dets) if i not in used]
-        self._update_unowned(persons, remaining, img, now)
+        self._update_unowned(persons, remaining, img, now, dt)
 
         return self.items_by_owner(), self._bags_to_draw(now)
 
     def items_by_owner(self):
         """{ real_id: ["backpack", ...] } ロック済みのカバンのクラス名"""
-        return {rid: sorted({BAG_CLASSES[b.cls] for b in bags}) for rid, bags in self.owned.items() if bags}
+        return {rid: sorted({BAG_CLASSES[b.cls] + ("?" if b.provisional else "") for b in bags if b.state != "gone"})
+                for rid, bags in self.owned.items() if any(b.state != "gone" for b in bags)}
 
     def rename_owner(self, old_id, new_id):
         """スタッフ登録で real_id が変わったとき、カバンの持ち主も付け替える"""
@@ -264,9 +342,10 @@ class BagTracker:
                 b.state, b.lost_since = "owner_absent", None
         if bags:
             self.owned.setdefault(new_id, []).extend(bags)
-        for tid, (t, rid, is_entry) in list(self.track_confirmed.items()):
+        for tid, rid in list(self.track_rid.items()):
             if rid == old_id:
-                self.track_confirmed[tid] = (t, new_id, is_entry)
+                self.track_rid[tid] = new_id
+        self._rename_pid(old_id, new_id)
 
     def bag_last_seen(self):
         """{ real_id: カバンが最後に見えた時刻 }（アーカイブの判定に使う）"""
@@ -305,29 +384,43 @@ class BagTracker:
         except Exception as e:
             print(f"⚠️ カバンの記録の読み込みに失敗しました: {e}")
 
-    # ------------------------------------------------------------ 人物の入場の管理
+    # ------------------------------------------------------------ 人物と時間の管理
 
-    def _update_person_states(self, persons, now):
-        if len(self.track_first_seen) > 2000:
-            # 長時間動かしたときに辞書が増え続けないよう、映っていない古いトラックを捨てる
+    @staticmethod
+    def _pid(person):
+        """時間を数える人の名前。照合が確定していれば real_id、照合待ちなら track_id"""
+        if person["status"] in CONFIRMED_STATUSES:
+            return person["real_id"]
+        return f"t:{person['track_id']}"
+
+    def _all_clocks(self):
+        for bags in self.owned.values():
+            for b in bags:
+                yield b.clock
+        for obj in self.unowned:
+            yield obj.clock
+
+    def _rename_pid(self, old, new):
+        for clock in self._all_clocks():
+            clock.rename(old, new)
+
+    def _update_person_states(self, persons):
+        """照合が確定した人の、照合待ちの間に数えた時間を real_id へ移す"""
+        if len(self.track_rid) > 2000:
             live = {p["track_id"] for p in persons}
-            old = [t for t, ts in self.track_first_seen.items() if t not in live and now - ts > 600]
-            for t in old:
-                self.track_first_seen.pop(t, None)
-                self.track_confirmed.pop(t, None)
+            self.track_rid = {t: r for t, r in self.track_rid.items() if t in live}
         for p in persons:
             tid = p["track_id"]
-            self.track_first_seen.setdefault(tid, now)
-            if p["status"] in CONFIRMED_STATUSES and tid not in self.track_confirmed:
-                rid = p["real_id"]
-                # 起動直後から映っている人（P4）と、すでにカバンを持つ人は入場として扱わない
-                is_entry = (self.track_first_seen[tid] >= self.start_time + BG_SEC
-                            and not self.owned.get(rid))
-                self.track_confirmed[tid] = (now, rid, is_entry)
+            if p["status"] in CONFIRMED_STATUSES and self.track_rid.get(tid) != p["real_id"]:
+                self.track_rid[tid] = p["real_id"]
+                self._rename_pid(f"t:{tid}", p["real_id"])
 
-    def _can_lock(self, tid, now):
-        info = self.track_confirmed.get(tid)
-        return info is not None and info[2] and now - info[0] <= ENTRY_SEC
+    def _count(self, clock, box, persons, now, dt):
+        """このフレームの持ち主の候補に時間を足し、候補（人物）を返す"""
+        cand = self._owner_candidate(box, persons)
+        if cand is not None and dt > 0:
+            clock.add(self._pid(cand), now, dt, box, cand["box"])
+        return cand
 
     # ------------------------------------------------------------ ロック済みのカバン
 
@@ -346,12 +439,12 @@ class BagTracker:
                     self._log("owner_returned", b, now)
                     b.state, b.owner_absent_since, b.lost_since = "with_owner", None, None
                     b.missed = 0
-                if b.state == "occluded":
-                    continue
+                if b.state == "occluded" and b.missed > MAX_MISS:
+                    continue  # 長く隠れていたものは、特徴量を使う再検出（_reacquire）に任せる
+                # 数フレームだけ検出が途切れたもの（occluded で MAX_MISS 以内）も、推定位置でそのまま対応づける
                 pred = from_rel(b.rel, owner["box"])
+                # 同じ物がフレームによって backpack と handbag に分かれて検出されるため、クラスは問わない
                 for i, (cls, box) in enumerate(dets):
-                    if cls != b.cls:
-                        continue
                     s_pred, s_static = iou(pred, box), iou(b.box, box)
                     if s_pred >= MATCH_IOU or s_static >= STATIC_IOU:
                         pairs.append((max(s_pred, s_static), s_static > s_pred, b, i, owner))
@@ -393,7 +486,7 @@ class BagTracker:
                     continue
                 best, best_i = 0.0, None
                 for i, (cls, box) in enumerate(dets):
-                    if i in used or cls != b.cls:
+                    if i in used:  # クラスは問わない（_match_with_owner と同じ理由）
                         continue
                     s = iou(b.box, box)
                     if s >= STATIC_IOU and s > best:
@@ -428,7 +521,7 @@ class BagTracker:
                     continue
                 d = dist_to_box(c, owner["box"]) / box_h(owner["box"])
                 for b in bags:
-                    if b.cls != cls or b.state not in ("occluded", "gone"):
+                    if b.state not in ("occluded", "gone"):  # クラスは問わない（特徴量で確かめる）
                         continue
                     if d > CLASS_PARAMS[cls]["reacq_ratio"]:
                         continue
@@ -456,6 +549,49 @@ class BagTracker:
             b.add_feature(feat)
             self._log("reacquired", b, now, score=sim)
 
+    def _update_owned_clocks(self, persons, img, now, dt):
+        """このフレームで位置の分かった持ち主の決まったカバンについて時間を数え、必要なら持ち主を移す"""
+        for bags in list(self.owned.values()):
+            for b in list(bags):
+                if b.last_seen != now or b.state == "gone":
+                    continue
+                cand = self._count(b.clock, b.box, persons, now, dt)
+                if cand is None or cand["status"] not in CONFIRMED_STATUSES:
+                    continue
+                pid, sec = b.clock.best_move()
+                if pid != cand["real_id"] or sec < OWNER_MOVE_SEC:
+                    continue
+                if b.provisional:
+                    # 仮の持ち主のカバンを、誰かが一緒に持って動いた → その人を持ち主にする
+                    self._transfer(b, cand, now, reason="confirmed")
+                elif pid != b.owner and sec >= b.clock.move_sec.get(b.owner, 0.0) + OWNER_SWITCH_MARGIN_SEC:
+                    self._transfer(b, cand, now, reason="switched")
+
+    def _transfer(self, b, person, now, reason):
+        """カバンの持ち主を person にする（仮の持ち主から本の持ち主への格上げも含む）"""
+        old, new = b.owner, person["real_id"]
+        old_sec = b.clock.move_sec.get(old, 0.0)
+        new_sec = b.clock.move_sec.get(new, 0.0)
+        if old == new and not b.provisional:
+            # 持ち主自身が、対応づけから外れていた自分のカバンを持って動いた（持ち主は変わらない）
+            b.rel = to_rel(b.box, person["box"])
+            b.state, b.owner_absent_since, b.lost_since, b.missed = "with_owner", None, None, 0
+            self._log("reacquired", b, now, score=new_sec)
+            return
+        if old != new:
+            self.owned[old].remove(b)
+            if not self.owned[old]:
+                del self.owned[old]
+            b.owner = new
+            same = [x for x in self.owned.get(new, []) if x.cls == b.cls]
+            b.bag_id = f"{new}-{BAG_CLASSES[b.cls]}" + (f"{len(same) + 1}" if same else "")
+            self.owned.setdefault(new, []).append(b)
+        b.provisional = False
+        b.rel = to_rel(b.box, person["box"])
+        b.state, b.owner_absent_since, b.lost_since, b.missed = "with_owner", None, None, 0
+        self._log_event("owner_changed", new, b.cls, b.box, now, bag_id=b.bag_id,
+                        detail=f"{reason} {old}->{new} move {old_sec:.1f}s/{new_sec:.1f}s")
+
     # ------------------------------------------------------------ 持ち主の付いていない検出
 
     @staticmethod
@@ -482,7 +618,7 @@ class BagTracker:
                 return True
         return False
 
-    def _update_unowned(self, persons, dets, img, now):
+    def _update_unowned(self, persons, dets, img, now, dt):
         # 前フレームの検出と IoU で対応づける
         matched_objs = set()
         for cls, box in dets:
@@ -494,15 +630,16 @@ class BagTracker:
                 if s >= TENTATIVE_IOU and s > best:
                     best, best_obj = s, obj
             if best_obj is None:
-                best_obj = UnownedBag(cls, box, self.frame)
+                best_obj = UnownedBag(cls, box, self.frame, now)
                 # 所持者不明のカバンの位置から動き出したものは、誰が持っても持ち主にしない
                 best_obj.from_background = any(iou(box, bg.cur_box) >= TENTATIVE_IOU for bg in self.background)
+                best_obj.origin = self._origin_bag(cls, box, now)
                 self.unowned.append(best_obj)
             else:
                 best_obj.hits.append(1)
-            best_obj.box, best_obj.last_frame = box, self.frame
+            best_obj.box, best_obj.last_frame, best_obj.last_seen = box, self.frame, now
             matched_objs.add(id(best_obj))
-            self._vote(best_obj, persons, img, now)
+            self._vote(best_obj, persons, img, now, dt)
 
         for obj in self.unowned:
             if id(obj) not in matched_objs:
@@ -510,13 +647,22 @@ class BagTracker:
 
         kept = []
         for obj in self.unowned:
-            if self.frame - obj.last_frame <= UNOWNED_DROP_FRAMES:
+            if obj not in self.unowned_locked and now - obj.last_seen <= UNOWNED_DROP_SEC:
                 kept.append(obj)
-            elif obj.confirmed and not obj.logged_unassigned:
+            elif obj not in self.unowned_locked and obj.confirmed and not obj.logged_unassigned:
                 self._log_event("unassigned", "", obj.cls, obj.box, now, detail="dropped")
         self.unowned = kept
+        self.unowned_locked = []
 
-    def _vote(self, obj, persons, img, now):
+    def _origin_bag(self, cls, box, now):
+        """持ち主の決まったカバンが、対応づけから外れる位置まで動かされたもの（持ち去りなど）なら、そのカバン"""
+        for bags in self.owned.values():
+            for b in bags:
+                if b.last_seen != now and b.state != "gone" and iou(b.box, box) >= TENTATIVE_IOU:
+                    return b
+        return None
+
+    def _vote(self, obj, persons, img, now, dt):
         p = CLASS_PARAMS[obj.cls]
         if not obj.confirmed:
             if sum(obj.hits) < p["confirm_k"]:
@@ -528,51 +674,55 @@ class BagTracker:
         if now < self.start_time + BG_SEC:
             bg = BackgroundBag(f"U{len(self.background) + 1}", obj.cls, obj.box, now)
             self.background.append(bg)
-            self.unowned.remove(obj)
+            self.unowned_locked.append(obj)
             self._log_event("background", "", bg.cls, bg.box, now, bag_id=bg.uid)
             return
 
         if obj.from_background:
             return
-        owner = self._owner_candidate(obj.box, persons)
-        if owner is None:
+        cand = self._count(obj.clock, obj.box, persons, now, dt)
+        if cand is None or cand["status"] not in CONFIRMED_STATUSES:
+            return
+        rid = cand["real_id"]
+
+        pid, sec = obj.clock.best_move()
+        origin = obj.origin if obj.origin is not None and obj.origin.state != "gone" else None
+        if pid == rid and sec >= OWNER_MOVE_SEC:
+            if origin is not None and origin.owner != rid and not origin.provisional:
+                # 持ち主の決まったカバンを別の人が持って動いた。今の持ち主より長く一緒に動いたら入れ替える
+                if sec < origin.clock.move_sec.get(origin.owner, 0.0) + OWNER_SWITCH_MARGIN_SEC:
+                    return
+            self._lock(obj, cand, img, now, provisional=False, origin=origin)
+        elif origin is None and obj.clock.provisional() == rid and obj.clock.best_move()[1] < OWNER_MOVE_SEC:
+            self._lock(obj, cand, img, now, provisional=True, origin=None)
+
+    def _lock(self, obj, person, img, now, provisional, origin):
+        rid = person["real_id"]
+        if origin is not None:
+            # 元のカバンの記録（特徴量・数えた時間）を引き継いで持ち主を移す
+            for k, v in obj.clock.move_sec.items():
+                origin.clock.move_sec[k] = max(origin.clock.move_sec.get(k, 0.0), v)
+            for k, v in obj.clock.near_sec.items():
+                origin.clock.near_sec[k] = max(origin.clock.near_sec.get(k, 0.0), v)
+            origin.box, origin.last_seen = obj.box, now
+            origin.add_feature(color_feature(img, obj.box))
+            self._transfer(origin, person, now, reason="carried")
+            self.unowned_locked.append(obj)
             return
 
-        obj.observed += 1
-        tid = owner["track_id"]
-        obj.votes[tid] = obj.votes.get(tid, 0) + 1
-        rel = to_rel(obj.box, owner["box"])
-        obj.rel[tid] = rel
-        obj.samples.setdefault(tid, []).append(
-            (center(obj.box), ((rel[0] + rel[2]) / 2, (rel[1] + rel[3]) / 2), box_h(owner["box"])))
-
-        if owner["status"] not in CONFIRMED_STATUSES:
-            return
-        if not self._can_lock(tid, now):
-            info = self.track_confirmed.get(tid)
-            if info and info[2] and not obj.logged_unassigned:
-                # 入場の期間を過ぎてから初めて持ち主の候補になった（対象外として記録だけする）
-                obj.logged_unassigned = True
-                self._log_event("unassigned", owner["real_id"], obj.cls, obj.box, now, detail="after_entry")
-            return
-        if obj.observed < LOCK_MIN_FRAMES:
-            return
-        votes = obj.votes[tid]
-        others = sum(v for t, v in obj.votes.items() if t != tid)
-        if votes / obj.observed < p["lock_ratio"] or others >= votes / 2:
-            return
-        if not self._moved_together(obj.samples[tid]):
-            return
-
-        rid = owner["real_id"]
-        bag = OwnedBag(rid, obj.cls, obj.rel[tid], obj.box, now)
+        bag = OwnedBag(rid, obj.cls, to_rel(obj.box, person["box"]), obj.box, now)
+        bag.provisional = provisional
+        bag.clock = obj.clock
         bag.add_feature(color_feature(img, obj.box))
         self.prof["feat_n"] += 1
         same = [b for b in self.owned.get(rid, []) if b.cls == obj.cls]
         bag.bag_id = f"{rid}-{BAG_CLASSES[obj.cls]}" + (f"{len(same) + 1}" if same else "")
         self.owned.setdefault(rid, []).append(bag)
-        self.unowned.remove(obj)
-        self._log("locked", bag, now, score=votes / obj.observed)
+        self.unowned_locked.append(obj)
+        sec = obj.clock.near_sec.get(rid, 0.0) if provisional else obj.clock.move_sec.get(rid, 0.0)
+        self._log_event("locked", rid, bag.cls, bag.box, now, score=sec, bag_id=bag.bag_id,
+                        detail=f"{'provisional near' if provisional else 'move'} {sec:.1f}s")
+        print(f"👜 [BAG] locked | {bag.bag_id} {BAG_CLASSES[bag.cls]}{'（仮）' if provisional else ''} | {sec:.1f}s")
 
     def _owner_candidate(self, box, persons):
         best_c, best = 0.0, None
@@ -598,18 +748,6 @@ class BagTracker:
             return None  # 2人とも距離 0（枠の内側）で差がない
         return dists[0][1]
 
-    @staticmethod
-    def _moved_together(samples):
-        """画面上では動いたが、持ち主に対する相対位置はほぼ一定だったか"""
-        if len(samples) < 2:
-            return False
-        abs_c = np.array([s[0] for s in samples])
-        rel_c = np.array([s[1] for s in samples])
-        h = float(np.mean([s[2] for s in samples]))
-        moved = float(np.max(np.ptp(abs_c, axis=0))) >= MOVE_MIN_RATIO * h
-        steady = float(np.max(np.std(rel_c, axis=0))) <= REL_STD_MAX
-        return moved and steady
-
     # ------------------------------------------------------------ 描画用の情報と記録
 
     def _bags_to_draw(self, now):
@@ -627,7 +765,8 @@ class BagTracker:
                     continue
                 minutes = int((now - b.owner_absent_since) // 60) if b.owner_absent_since else 0
                 out.append({"box": tuple(int(v) for v in b.box), "owner": b.owner, "key": b.bag_id,
-                            "label": f"ID:{b.owner} {BAG_CLASSES[b.cls]}", "style": style, "minutes": minutes})
+                            "label": f"ID:{b.owner}{'?' if b.provisional else ''} {BAG_CLASSES[b.cls]}",
+                            "style": style, "minutes": minutes})
         for bg in self.background:
             if now - bg.last_seen <= 1.0:  # 見えている間だけ（持ち去られた・隠れたら消える）
                 out.append({"box": tuple(int(v) for v in bg.cur_box), "owner": None, "key": bg.uid,
@@ -668,6 +807,6 @@ class BagTracker:
                             "" if score is None else f"{score:.3f}", detail])
         except OSError as e:
             print(f"⚠️ bag_events.csv への記録に失敗しました: {e}")
-        if event in ("locked", "reacquired", "owner_absent", "lost_suspected", "owner_returned", "gone"):
+        if event in ("reacquired", "owner_absent", "lost_suspected", "owner_returned", "gone", "owner_changed"):
             print(f"👜 [BAG] {event} | {bag_id or real_id} {BAG_CLASSES.get(cls, cls)}"
-                  + ("" if score is None else f" | score:{score:.2f}"))
+                  + ("" if score is None else f" | score:{score:.2f}") + (f" | {detail}" if detail else ""))

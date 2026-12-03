@@ -1,7 +1,7 @@
 # カバン検出と忘れ物判定の設計
 
 - 最終更新: 2026-12-04
-- 状態: 実装済み（`bag_tracker.py` ほか）。**§5.2 の持ち主の決め方を変更（2026-12-04 設計確定）**
+- 状態: 実装済み（`bag_tracker.py` ほか）。§5.2 の持ち主の決め方を 2026-12-04 に変更し実装済み。**実際のカメラでの検証は未実施**
 - 作業ブランチ: `feature/bag-detection`（`perf/realtime-pipeline` の 9e33beb から作成）
 - 対象（予定）: `filter.py`、`id_manager.py`、`visualizer.py`、`logger.py`、`server.py`、新規 `bag_tracker.py`
 - 関連文書: [`reid_architecture.md`](./reid_architecture.md)、[`implementation-gaps.md`](./implementation-gaps.md)
@@ -219,6 +219,8 @@ owned_bags = {
 | `occluded`（再検出） | ― | 持ち主が映っていて、持ち主の枠からの距離が「枠の高さ × `REACQ_RATIO`」以内、かつ特徴量の類似度が `FEAT_SIM_MIN` 以上 |
 | `owner_absent` / `lost_suspected` | 最後に検出された画面上の位置で固定 | 固定位置との IoU が 0.5 以上、かつ特徴量の類似度が `FEAT_SIM_MIN` 以上 |
 
+- 対応づけではクラス（backpack / handbag）を問わない。同じ物がフレームによって両方のクラスに分かれて検出されるためである（2026-12-04。録画で、持ち主の付いたリュックが handbag と検出されたフレームに別のカバンとして表示された）。
+- `occluded` になってから `MAX_MISS` フレーム以内のものは、`with_owner` と同じく推定位置で対応づける。検出が数フレーム途切れるたびに特徴量での再検出（`reacquired`）を繰り返さないためである（2026-12-04）。
 - `with_owner` で対応づいたら、`rel` を EMA（`EMA_ALPHA`）で更新する。
 - 対応づかなかった `with_owner` のカバンは `occluded` とし、推定位置を `MAX_MISS` フレームまで点線で描く。
   ロックは解除しない（P2）。
@@ -352,6 +354,12 @@ def _clean_expired_sessions(self, current_time, bag_last_seen=None):
 | 変更前後で同じ動画を流す | FPS の低下が 5% 以内か（N1）。人物の `track_id` の振られ方が変わらないか（F2） |
 
 検証では `LOST_SUSPECT_SEC` などの時間を短く設定して行う。
+
+### 持ち主の決め方の変更で確認したこと（2026-12-04）
+
+- 合成データのテスト 47 項目（仮の持ち主、2 人の近くにいた時間が同じくらいの場合、仮の持ち主から持って歩いた人への移動、持ち去りでの入れ替えと入れ替えない場合、照合待ちの時間の引き継ぎ、10 fps、クラスの入れ替わりなど）がすべて合格した。
+- `tests/20261105_102542.avi` の 14200 フレーム目から 3000 フレーム：床に置かれたリュックに、そばに座っている人の仮の持ち主（`ID:R004? backpack`）が付き、その後は同じカバンとして表示され続けた。
+- 処理時間は変更前（4fe8d62）と同じ条件で比べて差がなかった（どちらも約 24.5 ms。測定時は他の利用者の処理で GPU 使用率が 100% だった）。
 
 ### 実装時に確認したこと（2026-11-27）
 
