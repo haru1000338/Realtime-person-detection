@@ -6,6 +6,7 @@ STAFF_COLOR = (255, 100, 0)  # スタッフ：明るい青色 (B, G, R)
 VISITOR_COLOR = (0, 0, 255)  # 来場者：赤
 LOST_COLOR = (0, 165, 255)   # 忘れ物の可能性：オレンジ
 UNKNOWN_COLOR = (0, 200, 0)  # 所持者不明（起動時から置いてあるカバン）：緑（オレンジは忘れ物の可能性で使うため）
+PENDING_COLOR = (255, 255, 255)  # 持ち主がまだ決まっていないカバン：白
 BOOTH_COLOR = (255, 0, 0)
 
 FONT = cv2.FONT_HERSHEY_SIMPLEX
@@ -14,7 +15,7 @@ LABEL_GAP = 4               # 枠と文字の間隔（px）
 LABEL_FORGET_FRAMES = 30    # この間映らなかったラベルの位置は忘れる
 
 # 置く順番（小さいほど先に置き、後から置くものが避ける）
-PRIORITY_LOST, PRIORITY_PERSON, PRIORITY_BAG, PRIORITY_UNKNOWN = 0, 1, 2, 3
+PRIORITY_LOST, PRIORITY_PERSON, PRIORITY_BAG, PRIORITY_UNKNOWN, PRIORITY_PENDING = 0, 1, 2, 3, 4
 
 
 def _owner_color(real_id):
@@ -193,6 +194,11 @@ class Visualizer:
                 cv2.rectangle(output, (x0, y0), (x1, y1), LOST_COLOR, 4)
                 labels.append({"key": key, "text": f"LOST? {bag['label']} {bag['minutes']}min", "box": bag["box"],
                                "color": LOST_COLOR, "scale": 0.7, "thickness": 2, "priority": PRIORITY_LOST})
+                continue
+            if bag["style"] == "pending":
+                cv2.rectangle(output, (x0, y0), (x1, y1), PENDING_COLOR, 1)
+                labels.append({"key": key, "text": bag["label"], "box": bag["box"],
+                               "color": PENDING_COLOR, "scale": 0.5, "thickness": 1, "priority": PRIORITY_PENDING})
                 continue
             if bag["style"] == "unknown":
                 cv2.rectangle(output, (x0, y0), (x1, y1), UNKNOWN_COLOR, 2)

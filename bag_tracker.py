@@ -632,6 +632,13 @@ class BagTracker:
             if now - bg.last_seen <= 1.0:  # 見えている間だけ（持ち去られた・隠れたら消える）
                 out.append({"box": tuple(int(v) for v in bg.cur_box), "owner": None, "key": bg.uid,
                             "label": f"Unknown {BAG_CLASSES[bg.cls]}", "style": "unknown", "minutes": 0})
+        # 持ち主がまだ決まっていないカバン（判定中・持ち主にできなかったもの）。
+        # 「検出されていない」のか「持ち主が決まらない」のかを画面で見分けるため、このフレームで
+        # 検出された間だけ描く。誤検出のちらつきを避けるため、カバンとして確定したものに限る
+        for obj in self.unowned:
+            if obj.confirmed and obj.last_frame == self.frame:
+                out.append({"box": tuple(int(v) for v in obj.box), "owner": None, "key": f"pending:{id(obj)}",
+                            "label": f"{BAG_CLASSES[obj.cls]}?", "style": "pending", "minutes": 0})
         return out
 
     def _save_lost_crop(self, bag, img):
