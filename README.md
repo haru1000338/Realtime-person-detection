@@ -173,20 +173,44 @@ streamlit run app.py
 
 ### 2. カメラクライアント側の起動（ローカル環境）
 
-物理カメラが接続されているPCで実行します。`server.py` が起動していることを確認したうえで、`camera_client.py` の接続先をサーバーに合わせてください。また、カメラの接続番号（`VIDEO_SOURCE`）も適宜変更してください。（例: `VIDEO_SOURCE = 0`）
+物理カメラが接続されているPCで実行します。`server.py` が起動していることを確認したうえで、`camera_client.py` の接続先をサーバーに合わせてください。
 
-```python
-SERVER_URI = "ws://<サーバーのIPアドレス>:<公開ポート>/ws/upload"
+接続先は、`server.py` の起動時に表示される「カメラの接続先」を引数で渡します（`ws://` と `/ws/upload` は省略できます）。
+
+```bash
+python camera_client.py ws://<サーバーのIPアドレス>:<公開ポート>/ws/upload
+# または
+python camera_client.py <サーバーのIPアドレス>:<公開ポート>
 ```
 
-同じPCでサーバーもカメラも動かす場合は、`ws://localhost:8000/ws/upload` のままで問題ありません。
+引数を渡さない場合は、`camera_client.py` の先頭の変数 `SERVER_URI`（既定は `ws://localhost:8000/ws/upload`。同じPCでサーバーもカメラも動かす場合）に接続します。
+
+カメラは **MJPEG・1280x720・30fps** で開きます。USB カメラの多くは非圧縮（YUYV）だと 1280x720 で 10fps しか出せないためです。
+起動時に実際に適用された形式・解像度・fps が表示され、送信中は 5 秒ごとに取得と送信の fps が表示されます。
+
+実行条件は `camera_client.py` の先頭の「設定」の変数を書き換えて変えます。
+
+| 変数 | 既定値 | 内容 |
+|---|---|---|
+| `SERVER_URI` | `ws://localhost:8000/ws/upload` | 接続先（引数で渡した場合は引数が優先） |
+| `VIDEO_SOURCE` | `0` | 数字ならカメラの番号（内蔵カメラと USB カメラの切り替えなど）。文字列なら配信 URL か動画ファイル（動画ファイルは元の fps に合わせて送る） |
+| `WIDTH` / `HEIGHT` / `FPS` | `1280` / `720` / `30` | カメラに要求する解像度と fps |
+| `JPEG_QUALITY` | `70` | 送る JPEG の画質。通信が追いつかない（送信の fps が下がる）ときは下げる |
+
+Docker コンテナ内で `server.py` を動かす場合、コンテナからはホストのIPと公開ポートがわからないため、起動時に `PUBLIC_URL` で渡すと正しい接続先が表示されます。
+
+```bash
+docker exec -it -e PUBLIC_URL=<ホストのIPアドレス>:<公開ポート> <コンテナ名> python server.py
+```
+
+ホストのIPアドレスはホストで `ip -4 -brief addr` を実行し、`lo`・`docker0`・`br-` で始まるもの以外（物理ネットワークのインターフェース）のアドレスを使います。公開ポートは `docker ps` の `PORTS` 欄で `0.0.0.0:<公開ポート>->8000/tcp` の形で確認できます。
 
 ```bash
 # 1. 必要なライブラリのインストール（初回のみ）
 pip install opencv-python websockets
 
 # 2. カメラ映像の送信開始
-python camera_client.py
+python camera_client.py <サーバーのIPアドレス>:<公開ポート>
 ```
 
 ### 接続できない場合の確認

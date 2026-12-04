@@ -14,7 +14,8 @@ def load_data(filepath="dwell_log.csv"):
     if not os.path.exists(filepath):
         return pd.DataFrame()
 
-    column_names = ["Timestamp", "Booth_name", "Track_ID", "Real_ID", "Status", "ReID_Score", "Dwell_Time_sec"]
+    # Items は後から追加した列。追加前の7列の行は空になる
+    column_names = ["Timestamp", "Booth_name", "Track_ID", "Real_ID", "Status", "ReID_Score", "Dwell_Time_sec", "Items"]
     try:
         df = pd.read_csv(filepath, names=column_names, dtype=str)
     except Exception:
@@ -27,6 +28,7 @@ def load_data(filepath="dwell_log.csv"):
         df = df.iloc[1:]
 
     df["Dwell_Time_sec"] = pd.to_numeric(df["Dwell_Time_sec"], errors='coerce').fillna(0.0)
+    df["Items"] = df["Items"].fillna("")
     df["ReID_Score"] = pd.to_numeric(df["ReID_Score"], errors='coerce').fillna(0.0)
     df["Timestamp"] = pd.to_datetime(df["Timestamp"], errors='coerce')
     df = df.dropna(subset=["Timestamp"])
@@ -63,7 +65,8 @@ if not df.empty:
 
         # 1. 総来場者数（ユニークなReal_IDの数）
         visitors_count = filtered_df['Real_ID'].nunique()
-        col1.metric("総来場者数", f"{visitors_count} 人")
+        count_label = "総来場者数" if target == "来場者（高校生）のみ" else "ユニーク人数"
+        col1.metric(count_label, f"{visitors_count} 人")
 
         # 🌟 ポイント3: 「1人あたりの平均カメラ内滞在時間」
         # まず人(Real_ID)ごとに合計滞在時間を算出し、その平均を取る
@@ -119,7 +122,8 @@ if not df.empty:
             column_config={
                 "ReID_Score": st.column_config.NumberColumn("AI類似度", format="%.2f"),
                 "Dwell_Time_sec": st.column_config.NumberColumn("滞在時間(秒)", format="%.1f"),
-                "Status": st.column_config.TextColumn("ステータス")
+                "Status": st.column_config.TextColumn("ステータス"),
+                "Items": st.column_config.TextColumn("持ち物")
             }
         )
 

@@ -1,7 +1,7 @@
 # docker-compose.example.yml
 services:
-  trackeye:
-    container_name: trackeye
+  skri_torch:
+    container_name: skri_torch
     build: .
     deploy:
       resources:
