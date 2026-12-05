@@ -46,11 +46,16 @@ html_page = """
 <!DOCTYPE html>
 <html>
     <head>
-        <title>AI監視ダッシュボード</title>
+        <title>TrackEye</title>
         <style>
             body { font-family: sans-serif; text-align: center; background-color: #222; color: white; margin: 0; padding: 20px; }
             h2 { color: #00ffcc; }
-            .button-group { display: flex; justify-content: center; gap: 15px; margin-bottom: 20px; flex-wrap: wrap; }
+            /* 操作ボタンは右上のメニュー（☰）にしまい、普段は見せない */
+            #menu-toggle { position: fixed; top: 15px; right: 15px; z-index: 11; width: 44px; height: 44px; font-size: 22px; line-height: 1; color: white; background-color: #444; border: none; border-radius: 8px; cursor: pointer; opacity: 0.6; }
+            #menu-toggle:hover, #menu-toggle[aria-expanded="true"] { opacity: 1; }
+            #menu { display: none; position: fixed; top: 65px; right: 15px; z-index: 10; flex-direction: column; gap: 10px; padding: 12px; background-color: #333; border: 1px solid #555; border-radius: 10px; box-shadow: 0 4px 12px rgba(0,0,0,0.6); }
+            #menu.open { display: flex; }
+            #menu .btn { width: 100%; text-align: left; }
             .btn { padding: 15px 30px; font-size: 16px; font-weight: bold; color: white; border: none; border-radius: 8px; cursor: pointer; transition: 0.2s; }
             .btn-blue { background-color: #007bff; }
             .btn-blue:hover { background-color: #0056b3; transform: scale(1.05); }
@@ -64,12 +69,13 @@ html_page = """
         </style>
     </head>
     <body>
-        <h2>🔴 リアルタイム監視ダッシュボード</h2>
+        <h2>TrackEye</h2>
         
-        <div class="button-group">
-            <button class="btn btn-blue" onclick="registerStaff()">📸 スタッフ登録 (s)</button>
-            <button class="btn btn-orange" onclick="toggleHeatmap()">🔥 ヒートマップ切替 (h)</button>
-            <button class="btn btn-orange" onclick="toggleMetrics()">📊 デバッグ表示切替 (i)</button>
+        <button id="menu-toggle" aria-label="メニュー" aria-expanded="false" onclick="toggleMenu(event)">☰</button>
+        <div id="menu">
+            <button class="btn btn-blue" onclick="registerStaff(); closeMenu();">📸 スタッフ登録 (s)</button>
+            <button class="btn btn-orange" onclick="toggleHeatmap(); closeMenu();">🔥 ヒートマップ切替 (h)</button>
+            <button class="btn btn-orange" onclick="toggleMetrics(); closeMenu();">📊 デバッグ表示切替 (i)</button>
         </div>
         
         <div id="status-msg"></div>
@@ -82,6 +88,22 @@ html_page = """
         <img src="/video_feed" />
 
         <script>
+            function toggleMenu(event) {
+                event.stopPropagation();
+                const open = document.getElementById('menu').classList.toggle('open');
+                document.getElementById('menu-toggle').setAttribute('aria-expanded', open);
+            }
+
+            function closeMenu() {
+                document.getElementById('menu').classList.remove('open');
+                document.getElementById('menu-toggle').setAttribute('aria-expanded', 'false');
+            }
+
+            // メニューの外をクリックしたら閉じる
+            document.addEventListener('click', function(event) {
+                if (!document.getElementById('menu').contains(event.target)) closeMenu();
+            });
+
             function showMessage(msg) {
                 const el = document.getElementById('status-msg');
                 el.innerText = msg;
@@ -131,6 +153,7 @@ html_page = """
             setInterval(refreshLostItems, 3000);
 
             document.addEventListener('keydown', function(event) {
+                if (event.key === 'Escape') closeMenu();
                 if (event.key === 's' || event.key === 'S') registerStaff();
                 if (event.key === 'h' || event.key === 'H') toggleHeatmap();
                 if (event.key === 'i' || event.key === 'I') toggleMetrics();

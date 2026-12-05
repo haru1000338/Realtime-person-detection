@@ -7,7 +7,7 @@ VISITOR_COLOR = (0, 0, 255)  # 来場者：赤
 LOST_COLOR = (0, 165, 255)   # 忘れ物の可能性：オレンジ
 UNKNOWN_COLOR = (0, 200, 0)  # 所持者不明（起動時から置いてあるカバン）：緑（オレンジは忘れ物の可能性で使うため）
 PENDING_COLOR = (255, 255, 255)  # 持ち主がまだ決まっていないカバン：白
-BOOTH_COLOR = (255, 0, 0)
+AREA_COLOR = (255, 0, 0)
 
 FONT = cv2.FONT_HERSHEY_SIMPLEX
 LABEL_PAD = 2               # 文字の領域に足す余白（px）
@@ -101,7 +101,7 @@ class LabelLayout:
 
     def place(self, labels, fixed_rects, img_w, img_h):
         """labels: [{"key", "text", "box", "scale", "thickness", "priority"}]
-        fixed_rects: すでに置いてある文字の領域（ブース名など）
+        fixed_rects: すでに置いてある文字の領域（エリア名など）
         戻り値: [(label, 文字の領域 (x0, y0, x1, y1))]
         """
         self.frame += 1
@@ -143,19 +143,19 @@ class Visualizer:
     def __init__(self):
         self.layout = LabelLayout()
 
-    def draw(self, img, booths, tracks, bags=()):
+    def draw(self, img, areas, tracks, bags=()):
         output = img.copy()
         img_h, img_w = output.shape[:2]
         labels = []
 
-        # ブースの枠線と名前（名前は位置が固定なので、ほかのラベルが避ける対象にする）
-        booth_rects = []
-        for booth_name, pts in booths.items():
-            cv2.polylines(output, [pts], isClosed=True, color=BOOTH_COLOR, thickness=2)
+        # エリアの枠線と名前（名前は位置が固定なので、ほかのラベルが避ける対象にする）
+        area_rects = []
+        for area_name, pts in areas.items():
+            cv2.polylines(output, [pts], isClosed=True, color=AREA_COLOR, thickness=2)
             text_x, text_y = int(pts[0][0]) + 5, int(pts[0][1]) + 25
-            cv2.putText(output, booth_name, (text_x, text_y), FONT, 0.7, BOOTH_COLOR, 2)
-            (tw, th), base = cv2.getTextSize(booth_name, FONT, 0.7, 2)
-            booth_rects.append((text_x - LABEL_PAD, text_y - th - LABEL_PAD, text_x + tw + LABEL_PAD, text_y + base + LABEL_PAD))
+            cv2.putText(output, area_name, (text_x, text_y), FONT, 0.7, AREA_COLOR, 2)
+            (tw, th), base = cv2.getTextSize(area_name, FONT, 0.7, 2)
+            area_rects.append((text_x - LABEL_PAD, text_y - th - LABEL_PAD, text_x + tw + LABEL_PAD, text_y + base + LABEL_PAD))
 
         for track in tracks:
             x0, y0, x1, y1 = track["box"]
@@ -179,7 +179,7 @@ class Visualizer:
         labels.extend(self._draw_bags(output, bags))
 
         # 枠をすべて描いてから文字を描く（文字が枠の線で欠けないように）
-        for lab, rect in self.layout.place(labels, booth_rects, img_w, img_h):
+        for lab, rect in self.layout.place(labels, area_rects, img_w, img_h):
             _put_label(output, lab, rect)
         return output
 

@@ -133,11 +133,11 @@ def process_frame(model, img, heatmap_generator, data_logger, show_heatmap=True)
 
     # ここで raw_tracks を zone_analytics に渡す。この中で logger に命令が飛ぶ！
     t1 = time.perf_counter()
-    annotated_tracks, booths = zone_analytics.update(raw_tracks, source_img.shape, data_logger)
+    annotated_tracks, areas = zone_analytics.update(raw_tracks, source_img.shape, data_logger)
     t2 = time.perf_counter()
     annotated_img = heatmap_generator.apply(source_img, current_foot_positions, show=show_heatmap)
     t3 = time.perf_counter()
-    annotated_img = visualizer.draw(annotated_img, booths, annotated_tracks, bags_to_draw)
+    annotated_img = visualizer.draw(annotated_img, areas, annotated_tracks, bags_to_draw)
     t4 = time.perf_counter()
     t["zone"], t["heatmap"], t["draw"] = t2 - t1, t3 - t2, t4 - t3
 

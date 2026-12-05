@@ -9,33 +9,33 @@ class ZoneAnalytics:
         self.track_history = defaultdict(list)
         self.active_trackers = {}
         self.exit_candidates = {}
-        self.booths_rate = {
-            "Booth_A": np.array([[0, 0], [0.5, 0], [0.5, 1], [0, 1]], np.float32),
-            "Booth_B": np.array([[0.5, 0], [1, 0], [1, 1], [0.5, 1]], np.float32),
+        self.areas_rate = {
+            "Area_A": np.array([[0, 0], [0.5, 0], [0.5, 1], [0, 1]], np.float32),
+            "Area_B": np.array([[0.5, 0], [1, 0], [1, 1], [0.5, 1]], np.float32),
         }
 
-    def build_booths(self, img_w, img_h):
-        booths = {}
-        for booth_name, rate_pts in self.booths_rate.items():
+    def build_areas(self, img_w, img_h):
+        areas = {}
+        for area_name, rate_pts in self.areas_rate.items():
             pixel_pts = [[int(x * img_w), int(y * img_h)] for x, y in rate_pts]
-            booths[booth_name] = np.array(pixel_pts, dtype=np.int32)
-        return booths
+            areas[area_name] = np.array(pixel_pts, dtype=np.int32)
+        return areas
 
-    def _get_current_booth(self, foot_x, foot_y, booths):
-        for booth_name, pts in booths.items():
+    def _get_current_area(self, foot_x, foot_y, areas):
+        for area_name, pts in areas.items():
             is_inside = cv2.pointPolygonTest(pts, (foot_x, foot_y), False)
             if is_inside >= 0:
-                return booth_name
+                return area_name
         return None
 
     def _record(self, data_logger, entry, end_time):
-        data_logger.record_exit(entry["track_id"], end_time - entry["entry_time"], entry["Booth_name"],
+        data_logger.record_exit(entry["track_id"], end_time - entry["entry_time"], entry["Area_name"],
                                 entry["real_id"], entry["status"], entry["reid_score"],
                                 items=";".join(sorted(entry["items"])))
 
     def update(self, tracks, frame_shape, data_logger):
         img_h, img_w = frame_shape[:2]
-        booths = self.build_booths(img_w, img_h)
+        areas = self.build_areas(img_w, img_h)
         current_time = time.time()
         current_ids_in_roi = set()
         enriched_tracks = []
@@ -55,40 +55,40 @@ class ZoneAnalytics:
             if len(self.track_history[track_id]) > 30:
                 self.track_history[track_id].pop(0)
 
-            current_booth = self._get_current_booth(foot_x, foot_y, booths)
+            current_area = self._get_current_area(foot_x, foot_y, areas)
             dwell_time = 0.0
 
             # 🌟 滞在は real_id 単位で管理する。照合前（waiting/Unknown）は計測しない
             if status not in ("waiting", "Unknown"):
                 current_ids_in_roi.add(real_id)
-                entry = {"Booth_name": current_booth, "entry_time": current_time, "track_id": track_id,
+                entry = {"Area_name": current_area, "entry_time": current_time, "track_id": track_id,
                          "real_id": real_id, "status": status, "reid_score": reid_score, "items": items}
 
-                if current_booth:
+                if current_area:
                     if real_id in self.active_trackers:
                         previous = self.active_trackers[real_id]
-                        if previous["Booth_name"] != current_booth:
-                            # ブースを移動した瞬間の記録！
+                        if previous["Area_name"] != current_area:
+                            # エリアを移動した瞬間の記録！
                             self._record(data_logger, previous, current_time)
                             self.active_trackers[real_id] = entry
                         else:
-                            # 同じブースに滞在中（別トラックで戻ってきた場合もここで継続）
+                            # 同じエリアに滞在中（別トラックで戻ってきた場合もここで継続）
                             previous.update(track_id=track_id, status=status, reid_score=reid_score)
                             # 滞在中にロックされたカバンも、その滞在の持ち物として記録する
                             previous["items"] |= items
                     else:
-                        # 初めてブースに入った人
+                        # 初めてエリアに入った人
                         self.active_trackers[real_id] = entry
 
                     # ロスト中に戻ってきた場合は滞在を継続
                     self.exit_candidates.pop(real_id, None)
                     dwell_time = current_time - self.active_trackers[real_id]["entry_time"]
                 elif real_id in self.active_trackers:
-                    # 画面内でブースの外に出た瞬間の記録
+                    # 画面内でエリアの外に出た瞬間の記録
                     self._record(data_logger, self.active_trackers.pop(real_id), current_time)
                     self.exit_candidates.pop(real_id, None)
 
-            track["current_booth"] = current_booth
+            track["current_area"] = current_area
             track["dwell_time"] = dwell_time
             track["trajectory_points"] = list(self.track_history[track_id])
             enriched_tracks.append(track)
@@ -105,4 +105,4 @@ class ZoneAnalytics:
                 self._record(data_logger, self.active_trackers.pop(real_id), lost_time)
                 del self.exit_candidates[real_id]
 
-        return enriched_tracks, booths
+        return enriched_tracks, areas
